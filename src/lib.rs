@@ -46,6 +46,7 @@ pub enum Decision {
 
 #[cfg(feature = "sqlite")]
 pub mod paged;
+pub mod relational;
 pub mod simulation;
 pub mod storage;
 use std::collections::BTreeMap;
