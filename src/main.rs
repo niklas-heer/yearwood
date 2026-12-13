@@ -94,6 +94,7 @@ fn main() -> Result<()> {
                     "--with",
                     "boto3==1.44.23",
                     "python",
+                    "-I",
                     "-c",
                     include_str!("../tools/s3.py"),
                 ])

@@ -61,7 +61,12 @@ pub fn serve(path: &Path, address: &str) -> Result<()> {
         };
         let slot = Slot::take(&open);
         if slot.is_none() {
-            let _ = send(&mut stream, &error("too many connections"));
+            if stream
+                .set_write_timeout(Some(Duration::from_millis(100)))
+                .is_ok()
+            {
+                let _ = send(&mut stream, &error("too many connections"));
+            }
             continue;
         }
         let jobs = jobs.clone();

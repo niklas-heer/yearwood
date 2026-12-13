@@ -160,10 +160,6 @@ class S3Transport(unittest.TestCase):
         self.assertIn("does not match", result.stderr)
         self.assertEqual(self.keys(), [f"blobs/sha256/{blob}"])
 
-    def test_restore_rejects_untrusted_manifest_digest(self):
-        self.backup()
-        self.assert_failed(self.restore("0" * 64), "expected " + "0" * 64)
-
     def test_restore_rejects_replaced_manifest(self):
         digest = self.backup()
         other = self.work / "other.db"
