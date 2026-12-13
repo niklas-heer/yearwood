@@ -6,12 +6,66 @@ use yearwood::{
     storage::Log,
 };
 
+#[cfg(feature = "sqlite")]
+mod service;
+#[cfg(feature = "sqlite")]
+fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serde_json::Value> {
+    use serde_json::to_value;
+    use yearwood::relational::{Command, Version};
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+    enum Operation {
+        Head {
+            branch: Version,
+        },
+        At {
+            version: Version,
+        },
+        View {
+            version: Version,
+            show: u32,
+            buyer: u32,
+        },
+        Receipt {
+            version: Version,
+            id: u64,
+        },
+        Write {
+            branch: Version,
+            commands: Vec<Command>,
+        },
+        Fork {
+            from: Version,
+        },
+        Replay {
+            from: Version,
+            tip: Version,
+            source: String,
+        },
+    }
+    Ok(match serde_json::from_str(input)? {
+        Operation::Head { branch } => to_value(db.head(branch)?)?,
+        Operation::At { version } => to_value(db.at(version)?)?,
+        Operation::View {
+            version,
+            show,
+            buyer,
+        } => to_value(db.view(version, show, buyer)?)?,
+        Operation::Receipt { version, id } => to_value(db.receipt(version, id)?)?,
+        Operation::Write { branch, commands } => to_value(db.write(branch, &commands)?)?,
+        Operation::Fork { from } => to_value(db.fork(from)?)?,
+        Operation::Replay { from, tip, source } => to_value(db.replay(from, tip, &source)?)?,
+    })
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     const USAGE: &str =
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "sqlite")]
-    let usage = format!("{USAGE}\nyearwood to-sqlite LOG NEW_DB | to-log DB NEW_LOG");
+    let usage = format!(
+        "{USAGE}\nyearwood to-sqlite LOG NEW_DB | to-log DB NEW_LOG\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT"
+    );
     #[cfg(not(feature = "sqlite"))]
     let usage = USAGE;
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
@@ -19,6 +73,19 @@ fn main() -> Result<()> {
         return Ok(());
     }
     match args.as_slice() {
+        #[cfg(feature = "sqlite")]
+        [cmd, path] if cmd == "init" => {
+            yearwood::relational::Database::create(Path::new(path))?;
+            Ok(())
+        }
+        #[cfg(feature = "sqlite")]
+        [cmd, path, input] if cmd == "run" => {
+            let mut db = yearwood::relational::Database::open(Path::new(path))?;
+            println!("{}", dispatch(&mut db, input)?);
+            Ok(())
+        }
+        #[cfg(feature = "sqlite")]
+        [cmd, path, address] if cmd == "serve" => service::serve(Path::new(path), address),
         [cmd, path] if cmd == "demo" => demo(Path::new(path), 915),
         [cmd, path, seed] if cmd == "demo" => demo(Path::new(path), seed.parse()?),
         [cmd, path, version] if cmd == "inspect" => {

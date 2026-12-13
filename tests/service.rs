@@ -1,0 +1,213 @@
+#![cfg(feature = "sqlite")]
+
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpStream,
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+};
+use tempfile::tempdir;
+
+fn yearwood(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_yearwood"));
+    command.args(args);
+    command
+}
+
+fn init(db: &Path) -> Result<()> {
+    let out = yearwood(&["init", path(db)?]).output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+fn path(p: &Path) -> Result<&str> {
+    p.to_str().context("temporary path is not UTF-8")
+}
+
+/// A running `yearwood serve`, killed with SIGKILL when dropped.
+struct Server {
+    child: Child,
+    address: String,
+}
+
+impl Server {
+    fn start(db: &Path) -> Result<Self> {
+        let mut child = yearwood(&["serve", path(db)?, "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut address = String::new();
+        let stdout = child.stdout.take().context("no stdout")?;
+        BufReader::new(stdout).read_line(&mut address)?;
+        let address = address.trim().to_owned();
+        let server = Self { child, address };
+        ensure!(!server.address.is_empty(), "serve printed no address");
+        Ok(server)
+    }
+
+    fn client(&self) -> Result<Client> {
+        let stream = TcpStream::connect(&self.address)?;
+        Ok(Client {
+            reader: BufReader::new(stream.try_clone()?),
+            writer: stream,
+        })
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Client {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+}
+
+impl Client {
+    fn send(&mut self, bytes: &[u8]) -> Result<Value> {
+        self.writer.write_all(bytes)?;
+        self.writer.write_all(b"\n")?;
+        let mut line = String::new();
+        ensure!(self.reader.read_line(&mut line)? > 0, "connection closed");
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    fn call(&mut self, request: Value) -> Result<Value> {
+        self.send(request.to_string().as_bytes())
+    }
+}
+
+fn is_error(reply: &Value) -> bool {
+    reply.get("error").is_some_and(Value::is_string) && reply.get("ok").is_none()
+}
+
+#[test]
+fn answers_each_line_in_order_and_survives_bad_requests() -> Result<()> {
+    let dir = tempdir()?;
+    let db = dir.path().join("app.db");
+    init(&db)?;
+    let server = Server::start(&db)?;
+    let mut client = server.client()?;
+
+    assert_eq!(
+        client.call(json!({"op": "head", "branch": 0}))?,
+        json!({"ok": 0})
+    );
+    assert!(is_error(&client.send(b"{not json")?));
+    assert!(is_error(&client.send(b"{\"op\":\"\xff\"}")?));
+    assert!(is_error(&client.call(json!({"op": "no-such-op"}))?));
+    assert!(is_error(&client.send(&vec![b'x'; 100_000])?));
+    // Blank lines get no reply, so the next answer belongs to the fork.
+    client.writer.write_all(b"\n  \n")?;
+    assert_eq!(
+        client.call(json!({"op": "fork", "from": 0}))?,
+        json!({"ok": 1})
+    );
+    assert_eq!(
+        client.call(json!({"op": "head", "branch": 0}))?,
+        json!({"ok": 0})
+    );
+    Ok(())
+}
+
+#[test]
+fn concurrent_clients_share_one_database() -> Result<()> {
+    let dir = tempdir()?;
+    let db = dir.path().join("app.db");
+    init(&db)?;
+    let server = Server::start(&db)?;
+    let clients: Vec<_> = (0..8).map(|_| server.client()).collect::<Result<_>>()?;
+    let mut forks = thread::scope(|scope| {
+        let handles: Vec<_> = clients
+            .into_iter()
+            .map(|mut client| scope.spawn(move || client.call(json!({"op": "fork", "from": 0}))))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("client thread panicked"))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    forks.sort_by_key(|reply| reply["ok"].as_u64());
+    let expected: Vec<_> = (1..=8).map(|id| json!({"ok": id})).collect();
+    assert_eq!(forks, expected);
+    Ok(())
+}
+
+#[test]
+fn acknowledged_writes_survive_a_killed_server() -> Result<()> {
+    let dir = tempdir()?;
+    let db = dir.path().join("app.db");
+    init(&db)?;
+    {
+        let server = Server::start(&db)?;
+        let mut client = server.client()?;
+        for id in 1..=3 {
+            assert_eq!(
+                client.call(json!({"op": "fork", "from": 0}))?,
+                json!({"ok": id})
+            );
+        }
+    } // SIGKILL, with no chance to flush or clean up.
+    let server = Server::start(&db)?;
+    let mut client = server.client()?;
+    assert_eq!(
+        client.call(json!({"op": "fork", "from": 0}))?,
+        json!({"ok": 4})
+    );
+    Ok(())
+}
+
+#[test]
+fn refuses_remote_addresses_and_unopenable_databases() -> Result<()> {
+    let dir = tempdir()?;
+    let db = dir.path().join("app.db");
+    init(&db)?;
+    let missing = dir.path().join("missing").join("app.db");
+    for (file, address) in [(&db, "0.0.0.0:0"), (&missing, "127.0.0.1:0")] {
+        let out = yearwood(&["serve", path(file)?, address]).output()?;
+        assert!(!out.status.success(), "serve {address} started");
+        assert!(out.stdout.is_empty(), "serve {address} printed an address");
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_and_service_share_booking_receipts_after_restart() -> Result<()> {
+    let dir = tempdir()?;
+    let db = dir.path().join("shop");
+    init(&db)?;
+    let server = Server::start(&db)?;
+    let mut c = server.client()?;
+    let sale = json!({"op":"book","show":5,"buyer":7,"quantity":1,"id":42});
+    let reply = c.call(json!({"op":"write","branch":0,"commands":[
+        {"op":"show","id":5,"title":"Test","capacity":4},
+        {"op":"buyer","id":7,"name":"Sam"},sale]}))?;
+    assert_eq!(reply["ok"][2]["outcome"]["decision"], "Sold");
+    drop(server);
+    let request = json!({"op":"write","branch":0,"commands":[sale]});
+    let out = yearwood(&["run", path(&db)?, &request.to_string()]).output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout)?[0],
+        reply["ok"][2]
+    );
+    let server = Server::start(&db)?;
+    assert_eq!(
+        server.client()?.call(json!({"op":"head","branch":0}))?,
+        json!({"ok":3})
+    );
+    Ok(())
+}

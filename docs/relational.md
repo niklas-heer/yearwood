@@ -14,3 +14,28 @@ The [Rust API](../src/relational/mod.rs) offers a small in-memory model and a pe
 The [adapter](../src/relational/sqlite.rs) indexes each changed row by branch, key and version. A fork writes a parent reference and metadata. No show, buyer, booking or index entries from the parent need copying. An inherited row can require a lookup per ancestor branch. Deep forks cost more to read.
 
 Use synthetic labels. Earlier names and rule sources stay in history. This experiment has fixed tables, one writer at a time and no access controls.
+
+## Use the CLI or a local service
+
+Build with default features and run these commands from the project root. Each invocation of `run` prints one JSON value. An error goes to stderr with a nonzero exit code.
+
+```sh
+cargo build --locked
+work=$(mktemp -d)
+db="$work/shop.db"
+yw=target/debug/yearwood
+"$yw" init "$db"
+"$yw" run "$db" '{"op":"write","branch":0,"commands":[{"op":"show","id":1,"title":"Night","capacity":3},{"op":"buyer","id":2,"name":"Ada"},{"op":"book","id":7,"show":1,"buyer":2,"quantity":1}]}'
+"$yw" run "$db" '{"op":"view","version":3,"show":1,"buyer":2}'
+"$yw" run "$db" '{"op":"fork","from":2}'
+"$yw" run "$db" '{"op":"write","branch":4,"commands":[{"op":"book","id":7,"show":1,"buyer":2,"quantity":2}]}'
+"$yw" run "$db" '{"op":"receipt","version":5,"id":7}'
+"$yw" run "$db" '{"op":"head","branch":0}'
+"$yw" run "$db" '{"op":"at","version":3}'
+```
+
+The original branch stays at version 3 with one seat sold. Branch 4 ends at version 5 with two seats sold. A missing receipt returns `null`.
+
+A write can also include `{"op":"rule","source":"..."}`. Pass the contents of a Morrow file as a JSON string. To replay the first sale under another rule, send `{"op":"replay","from":2,"tip":3,"source":"..."}` with that source. The reply is the new branch ID.
+
+The [local service](service.md) accepts these same JSON requests over a loopback connection.
