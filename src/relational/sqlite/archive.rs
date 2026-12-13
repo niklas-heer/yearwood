@@ -170,10 +170,13 @@ impl Database {
         let tx = self.conn.unchecked_transaction()?;
         let mut heads = 1i64;
         let mut pointers = 0i64;
+        let mut postings = 0i64;
         let mut lookup =
             tx.prepare("SELECT 1 FROM changes WHERE b=? AND kind=? AND id=? AND v=?")?;
         batches(&tx, (0, genesis()), |records, _| {
+            let mut projection = tables::Projection::default();
             for r in records {
+                postings += projection.visit(&tx, r, true)?;
                 if r.command.is_none() {
                     heads += 1;
                 }
@@ -192,6 +195,11 @@ impl Database {
         })?;
         let actual: i64 = tx.query_row("SELECT count(*) FROM changes", [], |row| row.get(0))?;
         ensure!(pointers == actual, "unexpected row index");
+        if tx.table_exists(None, "postings")? {
+            let actual: i64 =
+                tx.query_row("SELECT count(*) FROM postings", [], |row| row.get(0))?;
+            ensure!(postings == actual, "unexpected table index");
+        }
         let actual: i64 = tx.query_row("SELECT count(*) FROM heads", [], |row| row.get(0))?;
         // A head has to name a fact on its own branch, and no fact
         // on that branch may be newer. Avoid sorting the entire history.

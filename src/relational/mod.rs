@@ -1,4 +1,4 @@
-//! Versioned ticket relations. Only the storage adapter knows SQL.
+//! Versioned user tables and ticket relations. Only the storage adapter knows SQL.
 use crate::{Decision, Rule};
 use anyhow::{Context, Result, ensure};
 use morrow::HostValue;
@@ -10,6 +10,10 @@ mod sqlite;
 #[cfg(feature = "sqlite")]
 pub use sqlite::{Commit, Cursor, Database};
 
+mod tables;
+use tables::TableHistory;
+pub use tables::{Column, Filter, Page, Row, Schema, Value};
+
 pub type Version = i64;
 pub const ORIGINAL: &str = include_str!("../../original.mr");
 pub const FIXED: &str = include_str!("../../fixed.mr");
@@ -18,6 +22,19 @@ pub const MAX_BATCH: usize = 10_000;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    CreateTable {
+        table: String,
+        schema: Schema,
+    },
+    Put {
+        table: String,
+        key: String,
+        values: Row,
+    },
+    Delete {
+        table: String,
+        key: String,
+    },
     Show {
         id: u32,
         title: String,
@@ -90,12 +107,13 @@ impl Record {
                     add(Key::Owned(show, buyer));
                 }
             }
-            None => {}
+            Some(Command::CreateTable { .. } | Command::Put { .. } | Command::Delete { .. })
+            | None => {}
         }
     }
 }
 
-trait History {
+trait History: TableHistory {
     fn record(&self, v: Version) -> Result<Record>;
     fn local(&self, branch: Version, cutoff: Version, key: Key) -> Result<Option<Record>>;
     fn highest_root_request(&self) -> Result<Option<u64>> {
@@ -108,29 +126,36 @@ trait History {
 #[derive(Default)]
 struct Lineage(Vec<(Version, Version)>);
 impl Lineage {
-    fn lookup(&mut self, history: &dyn History, base: Version, key: Key) -> Result<Option<Record>> {
+    fn segment(
+        &mut self,
+        history: &dyn History,
+        base: Version,
+        depth: usize,
+    ) -> Result<Option<(Version, Version)>> {
         ensure!(base >= 0, "invalid version");
-        let mut depth = 0;
-        loop {
-            if depth == self.0.len() {
-                let v = match self.0.last() {
-                    None => base,
-                    Some(&(0, _)) => break,
-                    Some(&(branch, cutoff)) => {
-                        let fork = history.record(branch)?;
-                        ensure!(
-                            fork.command.is_none() && fork.parent < branch && branch <= cutoff,
-                            "bad ancestry"
-                        );
-                        fork.parent
-                    }
-                };
-                if v == 0 {
-                    break;
+        if depth == self.0.len() {
+            let v = match self.0.last() {
+                None => base,
+                Some(&(0, _)) => return Ok(None),
+                Some(&(branch, cutoff)) => {
+                    let fork = history.record(branch)?;
+                    ensure!(
+                        fork.command.is_none() && fork.parent < branch && branch <= cutoff,
+                        "bad ancestry"
+                    );
+                    fork.parent
                 }
-                self.0.push((history.record(v)?.branch, v));
+            };
+            if v == 0 {
+                return Ok(None);
             }
-            let (branch, v) = self.0[depth];
+            self.0.push((history.record(v)?.branch, v));
+        }
+        Ok(self.0.get(depth).copied())
+    }
+    fn lookup(&mut self, history: &dyn History, base: Version, key: Key) -> Result<Option<Record>> {
+        let mut depth = 0;
+        while let Some((branch, v)) = self.segment(history, base, depth)? {
             if let Some(record) = history.local(branch, v, key)? {
                 return Ok(Some(record));
             }
@@ -149,6 +174,7 @@ struct Batch<'a> {
     last: Version,
     root_high: Option<u64>,
     lineage: Lineage,
+    tables: tables::Pending,
     rows: HashMap<Key, Option<Record>>,
     changes: Vec<Record>,
     rule: Option<(Version, Rule)>,
@@ -162,6 +188,7 @@ impl<'a> Batch<'a> {
             last,
             root_high: None,
             lineage: Lineage::default(),
+            tables: Default::default(),
             rows: HashMap::new(),
             changes: Vec::new(),
             rule: None,
@@ -229,6 +256,10 @@ impl<'a> Batch<'a> {
     fn apply(&mut self, cmd: &Command) -> Result<Record> {
         let mut outcome = None;
         match cmd {
+            Command::CreateTable { .. } | Command::Put { .. } | Command::Delete { .. } => {
+                self.tables
+                    .validate(self.history, &mut self.lineage, self.base, cmd)?;
+            }
             Command::Show {
                 id,
                 title,

@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{fs::File, path::Path};
 
 mod archive;
+mod tables;
 pub use archive::{Commit, Cursor};
 
 const FORMAT: &str = "yearwood/2 morrow-lang/1.1.0 book(int,int,int) fuel=1024";
@@ -175,6 +176,7 @@ fn append(conn: &Connection, changes: &[Record], previous: [u8; 32]) -> Result<[
     let mut index = conn.prepare_cached("INSERT INTO changes VALUES(?,?,?,?)")?;
     let mut digest = Sha256::new();
     digest.update(previous);
+    let mut projection = tables::Projection::default();
     for r in changes {
         let bytes = encode(r)?;
         let (v, b, p) = (r.version, r.branch, r.parent);
@@ -189,6 +191,7 @@ fn append(conn: &Connection, changes: &[Record], previous: [u8; 32]) -> Result<[
             }
         });
         result?;
+        projection.visit(conn, r, false)?;
     }
     let digest: [u8; 32] = digest.finalize().into();
     conn.execute(

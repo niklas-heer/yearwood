@@ -15,6 +15,22 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
     #[derive(serde::Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
     enum Operation {
+        Schema {
+            version: Version,
+            table: String,
+        },
+        Get {
+            version: Version,
+            table: String,
+            key: String,
+        },
+        Select {
+            version: Version,
+            table: String,
+            filter: Option<yearwood::relational::Filter>,
+            after: Option<String>,
+            limit: Option<usize>,
+        },
         Changes {
             after: yearwood::relational::Cursor,
         },
@@ -47,6 +63,25 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
         },
     }
     Ok(match serde_json::from_str(input)? {
+        Operation::Schema { version, table } => to_value(db.schema(version, &table)?)?,
+        Operation::Get {
+            version,
+            table,
+            key,
+        } => to_value(db.get(version, &table, &key)?)?,
+        Operation::Select {
+            version,
+            table,
+            filter,
+            after,
+            limit,
+        } => to_value(db.select(
+            version,
+            &table,
+            filter.as_ref(),
+            after.as_deref().unwrap_or(""),
+            limit.unwrap_or(50),
+        )?)?,
         Operation::Changes { after } => to_value(db.next_commit(after)?)?,
         Operation::Head { branch } => to_value(db.head(branch)?)?,
         Operation::At { version } => to_value(db.at(version)?)?,

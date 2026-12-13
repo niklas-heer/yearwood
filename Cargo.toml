@@ -20,6 +20,10 @@ required-features = ["sqlite"]
 name = "relational"
 required-features = ["sqlite"]
 
+[[example]]
+name = "tables"
+required-features = ["sqlite"]
+
 [dependencies]
 anyhow = "1"
 crc32fast = "1"

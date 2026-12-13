@@ -13,7 +13,7 @@ The [Rust API](../src/relational/mod.rs) offers a small in-memory model and a pe
 
 The [adapter](../src/relational/sqlite.rs) indexes each changed row by branch, key and version. A fork writes a parent reference and metadata. No show, buyer, booking or index entries from the parent need copying. An inherited row can require a lookup per ancestor branch. Deep forks cost more to read.
 
-Use synthetic labels. Earlier names and rule sources stay in history. This experiment has fixed tables, one writer at a time and no access controls.
+Use synthetic labels. Earlier names and rule sources stay in history. You can also [define your own tables](tables.md). Each file has one writer at a time and no access controls.
 
 ## Use the CLI or a local service
 
