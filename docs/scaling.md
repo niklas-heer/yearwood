@@ -120,3 +120,27 @@ On the same host, four trials in order gave the following results. Other process
 | 2 | 46,655 | 159 µs | 257 µs |
 | 2 | 47,419 | 158 µs | 257 µs |
 | 1 | 23,227 | 307 µs | 699 µs |
+
+### Verify and restore the large history
+
+Allow about 30 GB free in total for the source, archive, restored file and temporary files. After the relational run above, use the same shell and the release CLI.
+
+```bash
+run_capped() {
+    systemd-run --user -q --wait --pipe --collect \
+        -p MemoryMax=256000000 -p MemorySwapMax=0 -- \
+        /usr/bin/prlimit --as=256000000 -- "$PWD/target/release/yearwood" "$@"
+}
+run_capped verify "$db"
+run_capped export "$db" "$work/shop.ywa"
+run_capped restore "$work/shop.ywa" "$work/restored.db"
+for file in "$db" "$work/restored.db"; do
+    run_capped run "$file" '{"op":"head","branch":0}'
+    run_capped run "$file" '{"op":"view","version":100010256,"show":9999,"buyer":255}'
+    run_capped run "$file" '{"op":"receipt","version":100012256,"id":1}'
+done
+```
+
+These version numbers assume 100 million requests followed by the nested fork probe. The source and restored root both ended at version 100,010,256. Show 9,999 sold 512 seats and buyer 255 owned two. The deepest branch returned the first receipt at version 10,257.
+
+The measured source included two runs of the fork probe. Export took 75.8 seconds and wrote 5,701,459,779 bytes. Restore took 405.8 seconds including index verification. Both ran under the same memory limit as the bulk workload. The restore used the original branch-head check. The current verifier avoids sorting the history and passed a separate full check on the source. These timings cover local files. The [S3 tests](s3.md) used smaller histories.
