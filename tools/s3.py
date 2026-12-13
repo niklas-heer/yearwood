@@ -1,0 +1,237 @@
+"""Back up and restore Yearwood archives through a local S3-compatible endpoint.
+
+Usage: s3.py YEARWOOD_EXE {backup,restore} ...
+
+`yearwood s3 ...` runs this script with the path of the running executable
+first. The script calls that executable for `export` and `restore`, so every
+archive check stays in Yearwood. See docs/s3.md.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+
+CHUNK = 1024 * 1024
+PART = 8 * CHUNK
+MAX_MANIFEST = 1024 * 1024
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+HEX = re.compile(r"[0-9a-f]{64}")
+FORMAT = "yearwood-s3-backup"
+
+
+class Failure(Exception):
+    pass
+
+
+def blob_key(digest):
+    return f"blobs/sha256/{digest}"
+
+
+def manifest_key(name):
+    return f"manifests/{name}.json"
+
+
+def local_endpoint(url):
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or parts.hostname not in LOOPBACK_HOSTS:
+        raise argparse.ArgumentTypeError("must be an http(s) URL on 127.0.0.1, ::1 or localhost")
+    return url
+
+
+def backup_name(value):
+    if not NAME.fullmatch(value):
+        raise argparse.ArgumentTypeError("use 1-128 letters, digits, '.', '_' or '-', starting with a letter or digit")
+    return value
+
+
+def sha256_hex(value):
+    if not HEX.fullmatch(value):
+        raise argparse.ArgumentTypeError("must be 64 lowercase hex digits")
+    return value
+
+
+def client(endpoint):
+    region = boto3.session.Session().region_name or "us-east-1"
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        region_name=region,
+        aws_access_key_id="local-test",
+        aws_secret_access_key="local-test",
+        config=Config(proxies={}, s3={"addressing_style": "path"}, retries={"mode": "standard"}),
+    )
+
+
+def error_code(error):
+    return error.response.get("Error", {}).get("Code", "")
+
+
+def put_new(s3, bucket, key, body):
+    """Write key only if it does not exist. Return False if it already existed."""
+    try:
+        s3.put_object(Bucket=bucket, Key=key, Body=body, IfNoneMatch="*")
+        return True
+    except ClientError as error:
+        if error_code(error) in ("PreconditionFailed", "412"):
+            return False
+        raise
+
+
+def read_object(s3, bucket, key, sink, limit):
+    """Stream an object into sink. Return its SHA-256 and size, or fail past limit."""
+    try:
+        body = s3.get_object(Bucket=bucket, Key=key)["Body"]
+    except ClientError as error:
+        if error_code(error) in ("NoSuchKey", "404"):
+            raise Failure(f"s3://{bucket}/{key} is missing") from None
+        raise
+    digest = hashlib.sha256()
+    size = 0
+    with body:
+        for chunk in body.iter_chunks(CHUNK):
+            size += len(chunk)
+            if size > limit:
+                raise Failure(f"s3://{bucket}/{key} is larger than expected")
+            digest.update(chunk)
+            sink(chunk)
+    return digest.hexdigest(), size
+
+
+def check_object(s3, bucket, key, digest, size, sink=lambda chunk: None):
+    got_digest, got_size = read_object(s3, bucket, key, sink, size)
+    if (got_digest, got_size) != (digest, size):
+        raise Failure(f"s3://{bucket}/{key} does not match SHA-256 {digest} and {size} bytes")
+
+
+def run_yearwood(exe, *args):
+    result = subprocess.run([exe, *args], check=False, stdout=sys.stderr)
+    if result.returncode != 0:
+        raise Failure(f"yearwood {args[0]} exited with status {result.returncode}")
+
+
+def backup(args):
+    s3 = client(args.endpoint_url)
+    with tempfile.TemporaryDirectory(prefix="yearwood-s3-") as work:
+        archive = os.path.join(work, "archive")
+        run_yearwood(args.exe, "export", args.db, archive)
+        parts = []
+        size = os.stat(archive).st_size
+        with open(archive, "rb") as file:
+            while data := file.read(PART):
+                digest = hashlib.sha256(data).hexdigest()
+                key = blob_key(digest)
+                put_new(s3, args.bucket, key, data)
+                check_object(s3, args.bucket, key, digest, len(data))
+                parts.append(digest)
+
+    manifest = (
+        json.dumps(
+            {"format": FORMAT, "version": 1, "archive": {"parts": parts, "size": size}},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        + b"\n"
+    )
+    if len(manifest) > MAX_MANIFEST:
+        raise Failure("manifest too large")
+    manifest_digest = hashlib.sha256(manifest).hexdigest()
+    if not put_new(s3, args.bucket, manifest_key(args.name), manifest):
+        raise Failure(f"backup {args.name!r} already exists in bucket {args.bucket!r}")
+    check_object(s3, args.bucket, manifest_key(args.name), manifest_digest, len(manifest))
+    print(manifest_digest)
+
+
+def parse_manifest(data):
+    try:
+        manifest = json.loads(data)
+        archive = manifest["archive"]
+        parts, size = archive["parts"], archive["size"]
+    except (ValueError, TypeError, KeyError) as error:
+        raise Failure(f"manifest is malformed: {error}") from None
+    valid = (
+        manifest.get("format") == FORMAT
+        and manifest.get("version") == 1
+        and type(size) is int
+        and size > 0
+        and isinstance(parts, list)
+        and len(parts) == (size + PART - 1) // PART
+        and all(isinstance(d, str) and HEX.fullmatch(d) for d in parts)
+    )
+    if not valid:
+        raise Failure("manifest is not a version 1 Yearwood S3 backup")
+    return parts, size
+
+
+def restore(args):
+    if os.path.lexists(args.new_db):
+        raise Failure(f"{args.new_db} already exists")
+    s3 = client(args.endpoint_url)
+    chunks = []
+    digest, _ = read_object(s3, args.bucket, manifest_key(args.name), chunks.append, MAX_MANIFEST)
+    if digest != args.manifest_sha256:
+        raise Failure(f"manifest for {args.name!r} has SHA-256 {digest}, expected {args.manifest_sha256}")
+    parts, size = parse_manifest(b"".join(chunks))
+
+    with tempfile.TemporaryDirectory(prefix="yearwood-s3-") as work:
+        archive = os.path.join(work, "archive")
+        with open(archive, "xb") as file:
+            for digest in parts:
+                length = min(PART, size)
+                check_object(s3, args.bucket, blob_key(digest), digest, length, file.write)
+                size -= length
+        run_yearwood(args.exe, "restore", archive, args.new_db)
+
+
+def parser():
+    top = argparse.ArgumentParser(prog="yearwood s3", description="Back up Yearwood archives to a local S3 endpoint.")
+    commands = top.add_subparsers(dest="command", required=True)
+
+    def command(name, help_text, run):
+        sub = commands.add_parser(name, help=help_text, description=help_text)
+        sub.set_defaults(run=run)
+        sub.add_argument("--endpoint-url", required=True, type=local_endpoint, help="loopback S3 endpoint")
+        return sub
+
+    sub = command("backup", "Export DB and store it as a new named backup. Prints the manifest SHA-256.", backup)
+    sub.add_argument("db", metavar="DB")
+    sub.add_argument("bucket", metavar="BUCKET")
+    sub.add_argument("name", metavar="NAME", type=backup_name)
+
+    sub = command("restore", "Verify a named backup and restore it into a new database.", restore)
+    sub.add_argument("--manifest-sha256", required=True, type=sha256_hex, help="digest printed by backup")
+    sub.add_argument("bucket", metavar="BUCKET")
+    sub.add_argument("name", metavar="NAME", type=backup_name)
+    sub.add_argument("new_db", metavar="NEW_DB")
+    return top
+
+
+def main(argv):
+    if not argv:
+        print("usage: s3.py YEARWOOD_EXE {backup,restore} ...", file=sys.stderr)
+        return 2
+    args = parser().parse_args(argv[1:])
+    args.exe = argv[0]
+    try:
+        args.run(args)
+    except Failure as error:
+        print(f"yearwood s3: error: {error}", file=sys.stderr)
+        return 1
+    except (ClientError, BotoCoreError) as error:
+        print(f"yearwood s3: error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

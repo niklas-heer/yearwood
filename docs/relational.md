@@ -54,3 +54,5 @@ Export pins a read snapshot and checks the record checksums and commit digests. 
 Restore rebuilds the indexes in a private directory on the destination filesystem. It verifies the history and branch heads before publishing a new file via a hard link. Existing destinations and SQLite sidecars stop publication. A filesystem must support hard links.
 
 `verify` also checks every derived row pointer. It can take much longer than opening the database. Neither restore nor verification runs Morrow. A digest detects accidental changes. Get archives from a trusted source, since someone who can rewrite a whole archive can also recompute its digests.
+
+See [local S3 backup and restore](s3.md) to store and verify an archive in a local object store.
