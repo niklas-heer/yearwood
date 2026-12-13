@@ -13,9 +13,10 @@ fn read<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
     Ok(buffer)
 }
 fn digest_at(conn: &Connection, v: i64) -> Result<DigestBytes> {
-    Ok(conn
-        .prepare_cached("SELECT digest FROM commits WHERE tip=?")?
-        .query_row([v], |row| row.get(0))?)
+    conn.prepare_cached("SELECT digest FROM commits WHERE tip=?")?
+        .query_row([v], |row| row.get(0))
+        .optional()?
+        .with_context(|| format!("history diverged at {v}: no matching commit boundary"))
 }
 
 // Each batch ends at a stored commit boundary. A replay batch can also
@@ -132,6 +133,7 @@ impl Database {
     }
 
     fn receive(&mut self, records: &[Record], digest: DigestBytes) -> Result<()> {
+        ensure!(!self.uncertain, "reopen after uncertain commit");
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -157,7 +159,9 @@ impl Database {
             append(&tx, records, previous)? == digest,
             "wrong digest at {last}"
         );
+        self.uncertain = true;
         tx.commit()?;
+        self.uncertain = false;
         Ok(())
     }
 
@@ -189,11 +193,22 @@ impl Database {
         let actual: i64 = tx.query_row("SELECT count(*) FROM changes", [], |row| row.get(0))?;
         ensure!(pointers == actual, "unexpected row index");
         let actual: i64 = tx.query_row("SELECT count(*) FROM heads", [], |row| row.get(0))?;
-        let missing:bool=tx.query_row(
-            "SELECT EXISTS(SELECT b,max(v) FROM (SELECT 0 AS b,0 AS v UNION ALL SELECT b,v FROM facts)
-             GROUP BY b EXCEPT SELECT b,tip FROM heads)",[],|row|row.get(0))?;
+        // A head has to name a fact on its own branch, and no fact
+        // on that branch may be newer. Avoid sorting the entire history.
+        let invalid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM heads h LEFT JOIN facts f ON f.v=h.tip
+             WHERE (h.b!=0 OR h.tip IS NOT 0) AND f.b IS NOT h.b)",
+            [],
+            |row| row.get(0),
+        )?;
+        let missing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM facts f LEFT JOIN heads h ON f.b=h.b
+             WHERE h.tip IS NULL OR h.tip<f.v)",
+            [],
+            |row| row.get(0),
+        )?;
         ensure!(
-            heads == actual && !missing,
+            heads == actual && !invalid && !missing,
             "branch heads differ from history"
         );
         Ok(())
@@ -218,6 +233,7 @@ impl Database {
             replica.conn.table_exists(None, "replica")?,
             "destination must be a replica"
         );
+        ensure!(!replica.uncertain, "reopen after uncertain commit");
         let tx = self.conn.unchecked_transaction()?;
         ensure!(
             !tx.table_exists(None, "replica")?,

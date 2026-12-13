@@ -116,10 +116,17 @@ fn replica_resumes_at_commit_boundaries_and_refuses_divergence() -> Result<()> {
             },
         ],
     )?;
+    let split = dir.path().join("split");
+    Database::create_replica(&split)?;
+    let mut split = Database::open(&split)?;
+    other.fork(0)?;
+    other.sync(&mut split)?;
+    let err = source.sync(&mut split).unwrap_err();
+    assert!(err.to_string().contains("history diverged"));
+    assert_eq!(split.head(1)?, 1);
     assert_eq!(source.sync(&mut replica)?, 2);
     assert_eq!(source.sync(&mut replica)?, 0);
     assert!(other.sync(&mut replica).is_err());
-    other.fork(0)?;
     other.fork(1)?;
     assert!(other.sync(&mut replica).is_err());
     source.write(

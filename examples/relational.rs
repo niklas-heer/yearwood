@@ -1,4 +1,4 @@
-//! Synthetic Linux scale and fork probes. See docs/relational.md.
+//! Synthetic Linux scale and fork probes. See docs/scaling.md.
 use anyhow::{Context, Result, bail, ensure};
 use std::{env, fs, path::Path, time::Instant};
 use yearwood::{
