@@ -1,0 +1,208 @@
+use anyhow::{Context, Result, bail, ensure};
+use std::{cell::Cell, env, fs, path::Path, time::Instant};
+use yearwood::{
+    Db, Policy, Request, Rules,
+    simulation::{self, Fault, Memory},
+    storage::Log,
+};
+
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    const USAGE: &str =
+        "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
+    if args.is_empty() || args == ["--help"] || args == ["-h"] {
+        println!("Yearwood · The database you won't outgrow.\n{USAGE}");
+        return Ok(());
+    }
+    match args.as_slice() {
+        [cmd, path] if cmd == "demo" => demo(Path::new(path), 915),
+        [cmd, path, seed] if cmd == "demo" => demo(Path::new(path), seed.parse()?),
+        [cmd, path, version] if cmd == "inspect" => {
+            let fault = Cell::new(Fault::Clean);
+            let db = Db::open(Log(Memory {
+                bytes: fs::read(path)?,
+                fault: &fault,
+            }))?;
+            let v = version.parse()?;
+            for (id, receipt) in db.history(v, 0)? {
+                println!("v{id} {receipt:?} {:?}", db.at(id)?.seats);
+            }
+            println!("v{v} {:?}", db.at(v)?.seats);
+            Ok(())
+        }
+        [cmd] if cmd == "exhaustive" => exhaustive(),
+        [cmd, n] if cmd == "sweep" => sweep(n.parse()?),
+
+        _ => bail!("{USAGE}"),
+    }
+}
+
+fn demo(path: &Path, seed: u64) -> Result<()> {
+    let mut rules = Rules::bundled()?;
+    let steps = simulation::trace(seed)?;
+    let bad = simulation::run(&steps, Policy::Original, &mut rules)?;
+    ensure!(
+        bad == simulation::run(&simulation::trace(seed)?, Policy::Original, &mut rules)?,
+        "nondeterministic trace"
+    );
+    let fixed = simulation::run(&steps, Policy::Fixed, &mut rules)?;
+    ensure!(fixed.first_difference.is_none(), "fixed version failed");
+    println!("seed {seed}, original reproduced byte for byte");
+    for (step, answer) in steps.iter().zip(&bad.answers) {
+        println!("{step:?} => {answer:?}");
+    }
+    let Some(base) = bad.first_difference else {
+        bail!("no bug on seed {seed}, use 915 for a failing case")
+    };
+    let small = simulation::reduce(&steps, &mut rules)?;
+    println!(
+        "first mismatch on request {}, reduced to {small:?}",
+        base + 1
+    );
+
+    // Check that retrying after simulated crashes produced the exact real file.
+    let mut db = Db::create(Log::file(path, true)?)?;
+    for step in &steps {
+        db.book(0, step.request, Policy::Original, &mut rules)?;
+    }
+    drop(db);
+    ensure!(
+        fs::read(path)? == bad.bytes,
+        "simulation differs from clean disk"
+    );
+    let mut db = Db::open(Log::file(path, false)?)?;
+    let mut recorded = db.rules()?;
+    let original = db.head(0)?;
+    let initial = db.at(original)?;
+    let before = fs::metadata(path)?.len();
+    let branch = db.fork(base)?;
+    println!(
+        "forked v{base} as branch {branch} in {} bytes",
+        fs::metadata(path)?.len() - before
+    );
+    let mut changes = 0;
+    for (version, old) in db.history(original, base)? {
+        let old_input = db.at(db.at(version)?.parent)?.seats;
+        let new_input = db.at(db.head(branch)?)?.seats;
+        let r = old.request;
+        let v = db.book(branch, r, Policy::Fixed, &mut recorded)?;
+        let new = db.at(v)?.receipt.context("missing result")?;
+        ensure!(
+            new.decision == fixed.answers[version - 1],
+            "fork differs from full replay"
+        );
+        if old.decision != new.decision {
+            changes += 1;
+            println!(
+                "request {} buyer {} group {} | owned {} -> {}, free {} -> {} | {:?} -> {:?}",
+                r.id,
+                r.buyer,
+                r.quantity,
+                old_input.owned(r)?,
+                new_input.owned(r)?,
+                old_input.free(),
+                new_input.free(),
+                old.decision,
+                new.decision
+            );
+        }
+    }
+    drop(db);
+    let db = Db::open(Log::file(path, false)?)?;
+    let replayed = db.head(branch)?;
+    ensure!(
+        db.head(0)? == original && db.at(original)? == initial && initial.seats == bad.seats,
+        "original mutated"
+    );
+    ensure!(
+        db.at(replayed)?.seats == fixed.seats,
+        "wrong alternative state"
+    );
+    println!(
+        "{changes} decisions changed. Reopened original v{original} {:?}, fixed v{replayed} {:?}",
+        initial.seats, fixed.seats
+    );
+    Ok(())
+}
+
+fn sweep(count: u64) -> Result<()> {
+    ensure!(count > 0, "choose a positive seed count");
+    let now = Instant::now();
+    let mut rules = Rules::bundled()?;
+    let mut faults = [0u64; 4];
+    let mut failing = 0u64;
+    let mut changed = 0u64;
+    for seed in 1..=count {
+        let steps = simulation::trace(seed)?;
+        for step in &steps {
+            let slot = match step.fault {
+                Fault::Clean => 0,
+                Fault::FullDisk => 1,
+                Fault::LostReply => 2,
+                Fault::Prefix(_) => 3,
+            };
+            faults[slot] += 1;
+        }
+        let result = |version, rules: &mut Rules| {
+            simulation::run(&steps, version, rules)
+                .with_context(|| format!("seed {seed} {version:?} {steps:?}"))
+        };
+        let original = result(Policy::Original, &mut rules)?;
+        let fixed = result(Policy::Fixed, &mut rules)?;
+        ensure!(
+            fixed.first_difference.is_none(),
+            "failed seed {seed}, {steps:?}"
+        );
+        if original.first_difference.is_some() {
+            failing += 1;
+        }
+        changed += u64::try_from(
+            original
+                .answers
+                .iter()
+                .zip(&fixed.answers)
+                .filter(|(a, b)| a != b)
+                .count(),
+        )?;
+    }
+    println!("seeds 1..={count}, per policy [clean, full disk, lost reply, partial] {faults:?}");
+    println!(
+        "original mismatches {failing}, fixed mismatches 0, changed answers {changed}, elapsed {:?}",
+        now.elapsed()
+    );
+    Ok(())
+}
+
+// Enumerate the request space separately from the sampled fault schedules.
+fn exhaustive() -> Result<()> {
+    let start = Instant::now();
+    let mut rules = Rules::bundled()?;
+    let count = 8_u32.pow(6);
+    let mut failures = 0;
+    for code in 0..count {
+        let steps = (0..6)
+            .map(|i| {
+                let symbol = u8::try_from((code >> (3 * i)) & 7)?;
+                Ok(simulation::Step {
+                    request: Request {
+                        id: i + 1,
+                        buyer: symbol / 2,
+                        quantity: symbol % 2 + 1,
+                    },
+                    fault: Fault::Clean,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let original = simulation::run(&steps, Policy::Original, &mut rules)?;
+        let fixed = simulation::run(&steps, Policy::Fixed, &mut rules)?;
+        if original.first_difference.is_some() {
+            failures += 1;
+        }
+        ensure!(fixed.first_difference.is_none(), "mismatch on {steps:?}");
+    }
+    println!(
+        "{count} six-request histories without injected faults, original mismatches {failures}, fixed mismatches 0, elapsed {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}

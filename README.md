@@ -9,3 +9,41 @@ Imagine a ticket shop that accidentally lets one buyer take every seat. When you
 The first workload is a ticket shop with three seats. General tables, a production server and replication are open research questions. Use disposable data only.
 
 See the [design decisions](decisions/) for the reasoning behind the project.
+
+## Replay a sale
+
+Install [Rust with rustup](https://rustup.rs/). The checkout selects Rust 1.97.1. From the project root, run the following in a POSIX shell.
+
+```sh
+cargo build --locked
+work=$(mktemp -d)
+target/debug/yearwood demo "$work/show.yw" 915
+target/debug/yearwood inspect "$work/show.yw" 6
+target/debug/yearwood inspect "$work/show.yw" 12
+```
+
+The [original booking rule](original.mr) checks how many tickets a buyer already has. It forgets to count the group they are about to buy. The [fixed rule](fixed.mr) counts both. Rust runs each rule in Morrow with a bounded instruction budget.
+
+With seed 915 the first six requests let one buyer take all three seats. Version 7 branches from version 1. Replaying the remaining five requests changes three decisions.
+
+| Version | Seats per buyer, in buyer ID order |
+|---|---|
+| 6, original sales | `[3, 0, 0, 0]` |
+| 12, after the fix | `[1, 1, 1, 0]` |
+
+The demo refuses to overwrite a file. The native log records both rules, every request and its result, including declined sales. Reads reconstruct state from recorded results. The native reader builds an in-memory index proportional to the history.
+
+## Development
+
+With [mise](https://mise.jdx.dev/), review `mise.toml`, then run `mise trust`, `mise install` and `mise run check`. The same checks work directly with Cargo.
+
+```sh
+cargo fmt --all -- --check
+cargo check --locked --all-targets --all-features
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-features
+```
+
+Run `cargo run --locked -- sweep 1000` to simulate 1,000 repeatable scenarios with partial writes, full disks and lost replies. The simulator checks retries against a separate list of seat owners. The tests also kill a writer and reopen the file. Power loss and simultaneous writers remain outside this model.
+
+Yearwood is [MIT licensed](LICENSE).

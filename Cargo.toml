@@ -1,0 +1,25 @@
+[package]
+name = "yearwood"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+description = "An experimental embedded database with replayable history and writable branches"
+license = "MIT"
+repository = "https://github.com/niklas-heer/yearwood"
+publish = false
+
+[dependencies]
+anyhow = "1"
+crc32fast = "1"
+morrow-lang = { version = "=1.1.0", default-features = false, features = ["compiler"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"

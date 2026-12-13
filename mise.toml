@@ -1,0 +1,19 @@
+[tools]
+rust = { version = "1.97.1", profile = "minimal", components = ["clippy", "rustfmt", "rust-analyzer", "rust-src"] }
+
+[tasks.check]
+description = "Check formatting, compilation, lints and behavior"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo check --locked --all-targets --all-features",
+  "cargo clippy --locked --all-targets --all-features -- -D warnings",
+  "cargo test --locked --all-features",
+]
+
+[tasks.clean-debug]
+description = "Remove debug build artifacts"
+run = "cargo clean --profile dev"
+
+[tasks.clean]
+description = "Remove all Cargo build artifacts"
+run = "cargo clean"

@@ -1,0 +1,4 @@
+// The old rule checks the customer's total before adding the group.
+pub pure fn book(owned: Int, quantity: Int, free: Int) -> Int {
+    if quantity > free { 1 } else if owned >= 2 { 2 } else { 0 }
+}
