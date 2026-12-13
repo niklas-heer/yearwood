@@ -101,22 +101,40 @@ trait History {
     fn highest_root_request(&self) -> Result<Option<u64>> {
         Ok(None)
     }
-    fn lookup(&self, mut v: Version, key: Key) -> Result<Option<Record>> {
-        ensure!(v >= 0, "invalid version");
-        while v != 0 {
-            let branch = self.record(v)?.branch;
-            if let Some(record) = self.local(branch, v, key)? {
+}
+
+// Discover ancestry only as far as a miss requires. Each subsequent row
+// in the same transaction can reuse the branch IDs and version cutoffs.
+#[derive(Default)]
+struct Lineage(Vec<(Version, Version)>);
+impl Lineage {
+    fn lookup(&mut self, history: &dyn History, base: Version, key: Key) -> Result<Option<Record>> {
+        ensure!(base >= 0, "invalid version");
+        let mut depth = 0;
+        loop {
+            if depth == self.0.len() {
+                let v = match self.0.last() {
+                    None => base,
+                    Some(&(0, _)) => break,
+                    Some(&(branch, cutoff)) => {
+                        let fork = history.record(branch)?;
+                        ensure!(
+                            fork.command.is_none() && fork.parent < branch && branch <= cutoff,
+                            "bad ancestry"
+                        );
+                        fork.parent
+                    }
+                };
+                if v == 0 {
+                    break;
+                }
+                self.0.push((history.record(v)?.branch, v));
+            }
+            let (branch, v) = self.0[depth];
+            if let Some(record) = history.local(branch, v, key)? {
                 return Ok(Some(record));
             }
-            if branch == 0 {
-                break;
-            }
-            let fork = self.record(branch)?;
-            ensure!(
-                fork.command.is_none() && fork.parent < branch && branch <= v,
-                "bad ancestry"
-            );
-            v = fork.parent;
+            depth += 1;
         }
         Ok(None)
     }
@@ -130,6 +148,7 @@ struct Batch<'a> {
     branch: Version,
     last: Version,
     root_high: Option<u64>,
+    lineage: Lineage,
     rows: HashMap<Key, Option<Record>>,
     changes: Vec<Record>,
     rule: Option<(Version, Rule)>,
@@ -142,6 +161,7 @@ impl<'a> Batch<'a> {
             branch,
             last,
             root_high: None,
+            lineage: Lineage::default(),
             rows: HashMap::new(),
             changes: Vec::new(),
             rule: None,
@@ -154,7 +174,7 @@ impl<'a> Batch<'a> {
             slot.insert(if new_id {
                 None
             } else {
-                self.history.lookup(self.base, key)?
+                self.lineage.lookup(self.history, self.base, key)?
             });
         }
         Ok(self.rows[&key].as_ref())

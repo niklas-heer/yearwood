@@ -254,10 +254,12 @@ impl Database {
         self.conn.record(v)
     }
     pub fn view(&self, v: Version, show: u32, buyer: u32) -> Result<View> {
-        Batch::new(&self.conn, v, 0, 0).view(show, buyer)
+        let tx = self.conn.unchecked_transaction()?;
+        Batch::new(&*tx, v, 0, 0).view(show, buyer)
     }
     pub fn receipt(&self, v: Version, id: u64) -> Result<Option<Record>> {
-        self.conn.lookup(v, Key::Request(id))
+        let tx = self.conn.unchecked_transaction()?;
+        Lineage::default().lookup(&*tx, v, Key::Request(id))
     }
     pub fn scan(&self, mut visit: impl FnMut(Record) -> Result<()>) -> Result<()> {
         let mut stmt = self.conn.prepare("SELECT * FROM facts ORDER BY v")?;

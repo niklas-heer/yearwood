@@ -16,6 +16,10 @@ sqlite = ["dep:rusqlite", "dep:tempfile", "dep:sha2"]
 name = "milestone"
 required-features = ["sqlite"]
 
+[[example]]
+name = "relational"
+required-features = ["sqlite"]
+
 [dependencies]
 anyhow = "1"
 crc32fast = "1"
