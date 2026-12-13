@@ -99,4 +99,24 @@ The original linear workload on this host took 99.3 seconds to write 100 million
 
 On the large relational file a fork added zero indexed row bytes and grew the WAL by 12,392 bytes. The first new buyer grew it by another 16,480 bytes. The shuffled run wrote 100,000 sales in 2.21 seconds and checked all retries in 0.65 seconds. These timings include other activity on the host. Repeat them on the hardware and workload you plan to use.
 
-The original lookup walked the same branches once per row. Sharing the ancestry within a read and pinning one SQLite snapshot reduced the median join through 1,000 forks from 97.1 ms to 28.8 ms in a paired run. The same optimized join took 63 microseconds at depth one. The cost still grows with depth. The bulk and cold results above predate this change.
+The original lookup walked the same branches once per row. The reader now shares ancestry across rows and pins one SQLite snapshot. In a paired run through 1,000 forks, the median join fell from 97.1 ms to 28.8 ms. The same optimized join took 63 microseconds at depth one. The cost still grows with depth. The bulk and cold results above predate this change.
+
+### Read scaling on loopback
+
+After the shuffled run, build the release CLI and run the [read test](../tools/read_scale.py) with Python 3.10 or later. Leave the source idle during the test.
+
+```bash
+cargo build --release --locked
+python3 tools/read_scale.py target/release/yearwood "$work/shuffled"
+```
+
+The test starts a writer and two followers on separate files. It waits for both readers to reach version 110,010 and verifies their indexes. After a warmup, eight client processes check 16,000 historical joins per trial over persistent TCP connections. Each result must match the show, buyer, inventory and seat ownership at that version.
+
+On the same host, four trials in order gave the following results. Other processes shared the machine. These short runs measure local read throughput with warm caches. They give no estimate of distributed write throughput or lag during sustained writes.
+
+| Reader processes | Joins per second | Median round trip | 99th percentile |
+| --- | ---: | ---: | ---: |
+| 1 | 26,608 | 281 µs | 450 µs |
+| 2 | 46,655 | 159 µs | 257 µs |
+| 2 | 47,419 | 158 µs | 257 µs |
+| 1 | 23,227 | 307 µs | 699 µs |
