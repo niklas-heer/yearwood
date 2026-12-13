@@ -3,6 +3,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use sha2::{Digest, Sha256};
 use std::{fs::File, path::Path};
 
+mod archive;
+
 const FORMAT: &str = "yearwood/2 morrow-lang/1.1.0 book(int,int,int) fuel=1024";
 
 fn key_parts(key: Key) -> (u8, i64) {
@@ -57,10 +59,14 @@ fn decode(row: &rusqlite::Row<'_>) -> Result<Record> {
     let (version, branch, parent): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
     let bytes = row.get_ref(3)?.as_blob()?;
     ensure!(
-        version > 0
-            && (0..version).contains(&parent)
-            && (0..=version).contains(&branch)
-            && checksum(version, branch, parent, bytes) == row.get::<_, u32>(4)?,
+        checksum(version, branch, parent, bytes) == row.get::<_, u32>(4)?,
+        "damaged record {version}"
+    );
+    unpack(version, branch, parent, bytes)
+}
+fn unpack(version: i64, branch: i64, parent: i64, bytes: &[u8]) -> Result<Record> {
+    ensure!(
+        version > 0 && (0..version).contains(&parent) && (0..=version).contains(&branch),
         "damaged record {version}"
     );
     let (command, outcome) = if bytes.len() == 37 && matches!(bytes[0], 1..=3) {
@@ -103,7 +109,12 @@ fn decode(row: &rusqlite::Row<'_>) -> Result<Record> {
 impl History for Connection {
     fn highest_root_request(&self) -> Result<Option<u64>> {
         // Signed integer keys put the upper half of the u64 space first.
-        let max:Option<i64>=self.query_row("SELECT coalesce((SELECT max(id) FROM changes WHERE b=0 AND kind=6 AND id<0),(SELECT max(id) FROM changes WHERE b=0 AND kind=6))",[],|row|row.get(0))?;
+        let max: Option<i64> = self.query_row(
+            "SELECT coalesce((SELECT max(id) FROM changes WHERE b=0 AND kind=6 AND id<0),
+                             (SELECT max(id) FROM changes WHERE b=0 AND kind=6))",
+            [],
+            |row| row.get(0),
+        )?;
         Ok(Some(max.map_or(0, |n| u64::from_le_bytes(n.to_le_bytes()))))
     }
     fn record(&self, v: Version) -> Result<Record> {
@@ -113,7 +124,9 @@ impl History for Connection {
     }
     fn local(&self, branch: Version, cutoff: Version, key: Key) -> Result<Option<Record>> {
         let (kind, id) = key_parts(key);
-        let v:Option<i64>=self.prepare_cached("SELECT v FROM changes WHERE b=? AND kind=? AND id=? AND v<=? ORDER BY v DESC LIMIT 1")?.query_row(params![branch,kind,id,cutoff],|r|r.get(0)).optional()?;
+        let v:Option<i64>=self.prepare_cached(
+            "SELECT v FROM changes WHERE b=? AND kind=? AND id=? AND v<=? ORDER BY v DESC LIMIT 1"
+        )?.query_row(params![branch,kind,id,cutoff],|r|r.get(0)).optional()?;
         v.map(|v| {
             let record = self.record(v)?;
             let mut found = false;
@@ -146,6 +159,13 @@ fn cursor(conn: &Connection) -> Result<(i64, [u8; 32])> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?)
 }
+fn hash_record(digest: &mut Sha256, r: &Record, bytes: &[u8]) -> Result<()> {
+    for n in [r.version, r.branch, r.parent, i64::try_from(bytes.len())?] {
+        digest.update(n.to_le_bytes());
+    }
+    digest.update(bytes);
+    Ok(())
+}
 fn append(conn: &Connection, changes: &[Record], previous: [u8; 32]) -> Result<[u8; 32]> {
     let Some(tip) = changes.last() else {
         return Ok(previous);
@@ -159,10 +179,7 @@ fn append(conn: &Connection, changes: &[Record], previous: [u8; 32]) -> Result<[
         let (v, b, p) = (r.version, r.branch, r.parent);
         let crc = checksum(v, b, p, &bytes);
         fact.execute(params![v, b, p, &bytes, crc])?;
-        for n in [v, b, p, i64::try_from(bytes.len())?] {
-            digest.update(n.to_le_bytes());
-        }
-        digest.update(&bytes);
+        hash_record(&mut digest, r, &bytes)?;
         let mut result = Ok(());
         r.keys(|key| {
             let (kind, id) = key_parts(key);

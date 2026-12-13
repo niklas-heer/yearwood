@@ -1,0 +1,201 @@
+//! An archive carries a consistent prefix of the commit chain. Indexes and
+//! heads are rebuilt from records, never copied from SQLite pages.
+use super::*;
+use crate::paged::transfer::publish;
+use std::io::{BufReader, BufWriter, Read, Write};
+
+const MAGIC: &[u8; 4] = b"YWA2";
+type DigestBytes = [u8; 32];
+
+fn read<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
+    let mut buffer = [0; N];
+    input.read_exact(&mut buffer)?;
+    Ok(buffer)
+}
+fn digest_at(conn: &Connection, v: i64) -> Result<DigestBytes> {
+    Ok(conn
+        .prepare_cached("SELECT digest FROM commits WHERE tip=?")?
+        .query_row([v], |row| row.get(0))?)
+}
+
+// Each batch ends at a stored commit boundary. A replay batch can also
+// include the fork that precedes the replacement rule.
+fn batches(
+    conn: &Connection,
+    start: (i64, DigestBytes),
+    mut visit: impl FnMut(&[Record], DigestBytes) -> Result<()>,
+) -> Result<()> {
+    let (mut last, mut previous) = start;
+    ensure!(
+        digest_at(conn, last)? == previous,
+        "history diverged at {last}"
+    );
+    let mut commits = conn.prepare("SELECT tip,digest FROM commits WHERE tip>? ORDER BY tip")?;
+    let mut ends = commits.query([last])?;
+    let mut stmt = conn.prepare("SELECT * FROM facts WHERE v>? ORDER BY v")?;
+    let mut rows = stmt.query([last])?;
+    while let Some(end) = ends.next()? {
+        let tip: i64 = end.get(0)?;
+        ensure!(tip - last <= MAX_BATCH as i64 + 1, "oversized commit");
+        let mut records = Vec::new();
+        let mut hash = Sha256::new().chain_update(previous);
+        while last < tip {
+            let r = decode(rows.next()?.context("short history")?)?;
+            last += 1;
+            ensure!(r.version == last, "gap at {last}");
+            hash_record(&mut hash, &r, &encode(&r)?)?;
+            records.push(r);
+        }
+        previous = hash.finalize().into();
+        ensure!(
+            previous == end.get::<_, DigestBytes>(1)?,
+            "digest mismatch at {tip}"
+        );
+        visit(&records, previous)?;
+    }
+    ensure!(rows.next()?.is_none(), "uncommitted tail");
+    Ok(())
+}
+
+impl Database {
+    pub fn export(&self, dest: &Path) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let (last, expected) = cursor(&tx)?;
+        publish(dest, |path| {
+            let mut out = BufWriter::new(File::create_new(path)?);
+            out.write_all(MAGIC)?;
+            out.write_all(FORMAT.as_bytes())?;
+            out.write_all(FIXED.as_bytes())?;
+            out.write_all(&genesis())?;
+            out.write_all(&last.to_le_bytes())?;
+            out.write_all(&expected)?;
+            batches(&tx, (0, genesis()), |records, digest| {
+                out.write_all(&u32::try_from(records.len())?.to_le_bytes())?;
+                out.write_all(&digest)?;
+                for r in records {
+                    let bytes = encode(r)?;
+                    for v in [r.branch, r.parent] {
+                        out.write_all(&v.to_le_bytes())?;
+                    }
+                    out.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
+                    out.write_all(&bytes)?;
+                }
+                Ok(())
+            })?;
+            out.flush()?;
+            Ok(())
+        })
+    }
+
+    pub fn restore(archive: &Path, dest: &Path) -> Result<()> {
+        let mut input = BufReader::new(File::open(archive)?);
+        ensure!(
+            &read::<4>(&mut input)? == MAGIC
+                && read::<{ FORMAT.len() }>(&mut input)? == FORMAT.as_bytes()
+                && read::<{ FIXED.len() }>(&mut input)? == FIXED.as_bytes()
+                && read::<32>(&mut input)? == genesis(),
+            "unknown archive"
+        );
+        let last = i64::from_le_bytes(read(&mut input)?);
+        let expected = read::<32>(&mut input)?;
+        publish(dest, |path| {
+            let mut db = Self::create(path)?;
+            let mut v = 0;
+            while v < last {
+                let count = u32::from_le_bytes(read(&mut input)?);
+                ensure!(
+                    (1..=MAX_BATCH + 1).contains(&(count as usize)) && i64::from(count) <= last - v,
+                    "invalid commit size"
+                );
+                let digest = read::<32>(&mut input)?;
+                let mut records = Vec::new();
+                for _ in 0..count {
+                    v += 1;
+                    let branch = i64::from_le_bytes(read(&mut input)?);
+                    let parent = i64::from_le_bytes(read(&mut input)?);
+                    let len = u32::from_le_bytes(read(&mut input)?) as usize;
+                    ensure!(len <= 128 * 1024, "oversized record");
+                    let mut data = vec![0; len];
+                    input.read_exact(&mut data)?;
+                    let record = unpack(v, branch, parent, &data)?;
+                    ensure!(encode(&record)? == data, "noncanonical record");
+                    records.push(record);
+                }
+                db.receive(&records, digest)?;
+            }
+            ensure!(
+                input.read(&mut [0])? == 0 && cursor(&db.conn)? == (last, expected),
+                "wrong archive tail"
+            );
+            db.verify()
+        })
+    }
+
+    fn receive(&mut self, records: &[Record], digest: DigestBytes) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mut last, previous) = cursor(&tx)?;
+        let first = records.first().context("empty commit")?;
+        let mut parent = if first.command.is_none() {
+            if first.parent != 0 {
+                tx.record(first.parent)?;
+            }
+            first.parent
+        } else {
+            head(&tx, first.branch)?
+        };
+        for r in records {
+            last = last.checked_add(1).context("version overflow")?;
+            ensure!(
+                r.version == last && r.branch == first.branch && r.parent == parent,
+                "broken ancestry at {last}"
+            );
+            parent = last;
+        }
+        ensure!(
+            append(&tx, records, previous)? == digest,
+            "wrong digest at {last}"
+        );
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Check every fact, commit and derived pointer without executing a rule.
+    pub fn verify(&self) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut heads = 1i64;
+        let mut pointers = 0i64;
+        let mut lookup =
+            tx.prepare("SELECT 1 FROM changes WHERE b=? AND kind=? AND id=? AND v=?")?;
+        batches(&tx, (0, genesis()), |records, _| {
+            for r in records {
+                if r.command.is_none() {
+                    heads += 1;
+                }
+                let mut ok = true;
+                r.keys(|key| {
+                    let (kind, id) = key_parts(key);
+                    pointers += 1;
+                    ok &= matches!(
+                        lookup.exists(params![r.branch, kind, id, r.version]),
+                        Ok(true)
+                    );
+                });
+                ensure!(ok, "missing row index at {}", r.version);
+            }
+            Ok(())
+        })?;
+        let actual: i64 = tx.query_row("SELECT count(*) FROM changes", [], |row| row.get(0))?;
+        ensure!(pointers == actual, "unexpected row index");
+        let actual: i64 = tx.query_row("SELECT count(*) FROM heads", [], |row| row.get(0))?;
+        let missing:bool=tx.query_row(
+            "SELECT EXISTS(SELECT b,max(v) FROM (SELECT 0 AS b,0 AS v UNION ALL SELECT b,v FROM facts)
+             GROUP BY b EXCEPT SELECT b,tip FROM heads)",[],|row|row.get(0))?;
+        ensure!(
+            heads == actual && !missing,
+            "branch heads differ from history"
+        );
+        Ok(())
+    }
+}

@@ -39,3 +39,18 @@ The original branch stays at version 3 with one seat sold. Branch 4 ends at vers
 A write can also include `{"op":"rule","source":"..."}`. Pass the contents of a Morrow file as a JSON string. To replay the first sale under another rule, send `{"op":"replay","from":2,"tip":3,"source":"..."}` with that source. The reply is the new branch ID.
 
 The [local service](service.md) accepts these same JSON requests over a loopback connection.
+
+## Archive and verify a history
+
+```sh
+"$yw" verify "$db"
+"$yw" export "$db" "$work/shop.ywa"
+"$yw" restore "$work/shop.ywa" "$work/copy.db"
+"$yw" verify "$work/copy.db"
+```
+
+Export pins a read snapshot and checks the record checksums and commit digests. The archive carries the runtime identity, default rule and ordered commands with their recorded effects. It omits SQLite pages. A long export can delay checkpointing while writers grow the write-ahead log.
+
+Restore rebuilds the indexes in a private directory on the destination filesystem. It verifies the history and branch heads before publishing a new file via a hard link. Existing destinations and SQLite sidecars stop publication. A filesystem must support hard links.
+
+`verify` also checks every derived row pointer. It can take much longer than opening the database. Neither restore nor verification runs Morrow. A digest detects accidental changes. Get archives from a trusted source, since someone who can rewrite a whole archive can also recompute its digests.

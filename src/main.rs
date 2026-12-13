@@ -64,7 +64,7 @@ fn main() -> Result<()> {
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "sqlite")]
     let usage = format!(
-        "{USAGE}\nyearwood to-sqlite LOG NEW_DB | to-log DB NEW_LOG\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT"
+        "{USAGE}\nyearwood to-sqlite LOG NEW_DB | to-log DB NEW_LOG\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB"
     );
     #[cfg(not(feature = "sqlite"))]
     let usage = USAGE;
@@ -73,6 +73,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
     match args.as_slice() {
+        #[cfg(feature = "sqlite")]
+        [cmd, path] if cmd == "verify" => {
+            yearwood::relational::Database::open(Path::new(path))?.verify()
+        }
+        #[cfg(feature = "sqlite")]
+        [cmd, path, dest] if cmd == "export" => {
+            yearwood::relational::Database::open(Path::new(path))?.export(Path::new(dest))
+        }
+        #[cfg(feature = "sqlite")]
+        [cmd, path, dest] if cmd == "restore" => {
+            yearwood::relational::Database::restore(Path::new(path), Path::new(dest))
+        }
         #[cfg(feature = "sqlite")]
         [cmd, path] if cmd == "init" => {
             yearwood::relational::Database::create(Path::new(path))?;

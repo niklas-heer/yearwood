@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 use std::{collections::BTreeMap, fs::File, path::Path};
 
-mod transfer;
+pub(crate) mod transfer;
 pub use transfer::{to_log, to_sqlite};
 
 const WIDTH: usize = 40;

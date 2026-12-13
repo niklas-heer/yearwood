@@ -56,7 +56,7 @@ fn compare(log: &Native, db: &Paged) -> Result<()> {
 
 // Keep incomplete files private. A hard link publishes a single closed file
 // without replacing a destination that appeared while we were working.
-fn publish(dest: &Path, build: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+pub(crate) fn publish(dest: &Path, build: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     ensure!(!dest.try_exists()?, "destination already exists");
     let parent = dest
         .parent()
