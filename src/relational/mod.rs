@@ -8,7 +8,7 @@ use std::collections::HashMap;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 #[cfg(feature = "sqlite")]
-pub use sqlite::Database;
+pub use sqlite::{Commit, Cursor, Database};
 
 pub type Version = i64;
 pub const ORIGINAL: &str = include_str!("../../original.mr");

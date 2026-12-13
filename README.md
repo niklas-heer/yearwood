@@ -8,6 +8,15 @@ Imagine a ticket shop that accidentally lets one buyer take every seat. When you
 
 The [relational workload](docs/relational.md) links shows, buyers and bookings. The three-seat demo below still uses its original format. Both formats are experimental. Use disposable data only.
 
+## Try the relational store
+
+- [Create a shop and replay bookings](docs/relational.md) through the embedded Rust API or the JSON CLI.
+- [Run a writer and local read replicas](docs/service.md) with the same executable.
+- [Export and restore a history](docs/relational.md#archive-and-verify-a-history) or [test a local S3 backup](docs/s3.md).
+- [Reproduce the 100-million-request run](docs/scaling.md#relational-workload) under a 256 MB memory limit.
+
+Use trusted local processes and synthetic data. The server has no authentication. Reads can lag on replicas. Each file has one writer, and there is no automatic failover.
+
 See the [design decisions](decisions/) for the reasoning behind the project.
 
 ## Replay a sale
@@ -39,7 +48,7 @@ The demo uses the native log. The [paged store](src/paged.rs) uses bundled SQLit
 
 The SQLite feature is on by default and needs a C compiler. Use `cargo build --locked --no-default-features` for the native log alone. Both formats are experimental.
 
-[SQLite WAL](https://sqlite.org/wal.html) permits one writer at a time per file. Processes sharing the WAL must run on one host. A server could own a file and batch requests. Replication across machines would need its own protocol. A cheap fork of four bytes tells us little about the cost of branching a database with many related tables.
+[SQLite WAL](https://sqlite.org/wal.html) permits one writer at a time per file. Processes sharing the WAL must run on one host. The relational service sends committed records over loopback. Its replicas keep separate files. The original paging benchmark below remains available for comparison.
 
 ### Move a history between stores
 

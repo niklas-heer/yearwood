@@ -249,3 +249,76 @@ impl Database {
         Ok(end.0 - start.0)
     }
 }
+
+/// A single complete commit for loopback replication. The digest covers
+/// the previous prefix and the exact records in order.
+#[derive(Serialize, Deserialize)]
+pub struct Commit {
+    records: Vec<Record>,
+    digest: DigestBytes,
+}
+pub type Cursor = (Version, DigestBytes);
+
+impl Database {
+    pub fn replica_cursor(&self) -> Result<Cursor> {
+        ensure!(
+            self.conn.table_exists(None, "replica")?,
+            "destination must be a replica"
+        );
+        ensure!(!self.uncertain, "reopen after uncertain commit");
+        cursor(&self.conn)
+    }
+
+    /// Return the next commit, or None at the head of the source.
+    pub fn next_commit(&self, after: Cursor) -> Result<Option<Commit>> {
+        let tx = self.conn.unchecked_transaction()?;
+        ensure!(
+            !tx.table_exists(None, "replica")?,
+            "expected a writable source"
+        );
+        ensure!(
+            after.0 >= 0 && digest_at(&tx, after.0)? == after.1,
+            "history diverged at {}",
+            after.0
+        );
+        let end: Option<Cursor> = tx
+            .query_row(
+                "SELECT tip,digest FROM commits WHERE tip>? ORDER BY tip LIMIT 1",
+                [after.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((tip, digest)) = end else {
+            return Ok(None);
+        };
+        ensure!(tip - after.0 <= MAX_BATCH as i64 + 1, "oversized commit");
+        let mut stmt = tx.prepare("SELECT * FROM facts WHERE v>? AND v<=? ORDER BY v")?;
+        let mut rows = stmt.query([after.0, tip])?;
+        let mut records = Vec::new();
+        let mut size = 0;
+        while let Some(row) = rows.next()? {
+            size += row.get_ref(3)?.as_blob()?.len();
+            ensure!(
+                size <= 4 * 1024 * 1024,
+                "commit exceeds service limit, use file sync"
+            );
+            records.push(decode(row)?);
+        }
+        ensure!(records.len() == (tip - after.0) as usize, "short history");
+        Ok(Some(Commit { records, digest }))
+    }
+
+    /// The caller must trust the source. A hash chain cannot authenticate a writer.
+    pub fn apply_commit(&mut self, commit: Commit) -> Result<()> {
+        self.replica_cursor()?;
+        ensure!(commit.records.len() <= MAX_BATCH + 1, "oversized commit");
+        for r in &commit.records {
+            let data = encode(r)?;
+            ensure!(
+                unpack(r.version, r.branch, r.parent, &data)? == *r,
+                "invalid record"
+            );
+        }
+        self.receive(&commit.records, commit.digest)
+    }
+}

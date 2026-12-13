@@ -15,6 +15,9 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
     #[derive(serde::Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
     enum Operation {
+        Changes {
+            after: yearwood::relational::Cursor,
+        },
         Head {
             branch: Version,
         },
@@ -44,6 +47,7 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
         },
     }
     Ok(match serde_json::from_str(input)? {
+        Operation::Changes { after } => to_value(db.next_commit(after)?)?,
         Operation::Head { branch } => to_value(db.head(branch)?)?,
         Operation::At { version } => to_value(db.at(version)?)?,
         Operation::View {
@@ -64,7 +68,7 @@ fn main() -> Result<()> {
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "sqlite")]
     let usage = format!(
-        "{USAGE}\nyearwood to-sqlite LOG NEW_DB | to-log DB NEW_LOG\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA"
+        "{USAGE}\nyearwood to-sqlite LOG NEW_DB | to-log DB NEW_LOG\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS"
     );
     #[cfg(not(feature = "sqlite"))]
     let usage = USAGE;
@@ -73,6 +77,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     match args.as_slice() {
+        #[cfg(feature = "sqlite")]
+        [cmd, path, address, source] if cmd == "follow" => {
+            service::follow(Path::new(path), address, source.parse()?)
+        }
         #[cfg(feature = "sqlite")]
         [cmd, path] if cmd == "replica" => {
             yearwood::relational::Database::create_replica(Path::new(path))

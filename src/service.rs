@@ -37,6 +37,9 @@ type Job = (String, SyncSender<Value>);
 /// Serve the database at `path` on a loopback `address` until the process ends.
 /// Prints the bound address on stdout once the database has opened.
 pub fn serve(path: &Path, address: &str) -> Result<()> {
+    serve_with(path, address, || Ok(()))
+}
+fn serve_with(path: &Path, address: &str, start: impl FnOnce() -> Result<()>) -> Result<()> {
     let addresses: Vec<_> = address
         .to_socket_addrs()
         .with_context(|| format!("resolve {address}"))?
@@ -47,6 +50,7 @@ pub fn serve(path: &Path, address: &str) -> Result<()> {
     );
     let listener = TcpListener::bind(&addresses[..]).with_context(|| format!("bind {address}"))?;
     let jobs = start_worker(path)?;
+    start()?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}", listener.local_addr()?)?;
     stdout.flush()?;
@@ -208,5 +212,67 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Run the normal read service while a second connection follows a source.
+/// Each reconnect resumes from the local committed digest.
+pub fn follow(path: &Path, address: &str, source: std::net::SocketAddr) -> Result<()> {
+    ensure!(source.ip().is_loopback(), "source must be on loopback");
+    Database::open(path)?.replica_cursor()?;
+    let local = path.to_owned();
+    // Only start pulling after the listener binds and the database opens.
+    serve_with(path, address, move || {
+        thread::Builder::new()
+            .name("yearwood-follower".into())
+            .spawn(move || {
+                loop {
+                    let result = catch_unwind(|| follow_connection(&local, source));
+                    match result {
+                        Ok(Err(e)) => eprintln!("replication paused: {e:#}"),
+                        Err(_) => eprintln!("replication worker panicked"),
+                        Ok(Ok(())) => {}
+                    }
+                    thread::sleep(Duration::from_secs(1));
+                }
+            })?;
+        Ok(())
+    })
+}
+fn follow_connection(path: &Path, source: std::net::SocketAddr) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Response {
+        Error {
+            error: String,
+        },
+        Success {
+            ok: Option<yearwood::relational::Commit>,
+        },
+    }
+    let mut replica = Database::open(path)?;
+    let mut stream = TcpStream::connect_timeout(&source, Duration::from_secs(3))?;
+    stream.set_read_timeout(Some(IDLE))?;
+    stream.set_write_timeout(Some(IDLE))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut bytes = Vec::new();
+    loop {
+        send(
+            &mut stream,
+            &json!({"op":"changes","after":replica.replica_cursor()?}),
+        )?;
+        bytes.clear();
+        (&mut reader)
+            .take(8 * 1024 * 1024)
+            .read_until(b'\n', &mut bytes)?;
+        ensure!(
+            bytes.last() == Some(&b'\n'),
+            "source closed or reply too large"
+        );
+        match serde_json::from_slice::<Response>(&bytes)? {
+            Response::Error { error } => anyhow::bail!("{error}"),
+            Response::Success { ok: None } => thread::sleep(Duration::from_millis(250)),
+            Response::Success { ok: Some(commit) } => replica.apply_commit(commit)?,
+        }
     }
 }

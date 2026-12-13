@@ -39,9 +39,10 @@ struct Server {
 
 impl Server {
     fn start(db: &Path) -> Result<Self> {
-        let mut child = yearwood(&["serve", path(db)?, "127.0.0.1:0"])
-            .stdout(Stdio::piped())
-            .spawn()?;
+        Self::launch(&["serve", path(db)?, "127.0.0.1:0"])
+    }
+    fn launch(args: &[&str]) -> Result<Self> {
+        let mut child = yearwood(args).stdout(Stdio::piped()).spawn()?;
         let mut address = String::new();
         let stdout = child.stdout.take().context("no stdout")?;
         BufReader::new(stdout).read_line(&mut address)?;
@@ -53,6 +54,7 @@ impl Server {
 
     fn client(&self) -> Result<Client> {
         let stream = TcpStream::connect(&self.address)?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
         Ok(Client {
             reader: BufReader::new(stream.try_clone()?),
             writer: stream,
@@ -210,4 +212,57 @@ fn cli_and_service_share_booking_receipts_after_restart() -> Result<()> {
         json!({"ok":3})
     );
     Ok(())
+}
+
+#[test]
+fn follower_catches_up_after_a_disconnect_and_rejects_writes() -> Result<()> {
+    use std::time::{Duration, Instant};
+    use yearwood::relational::Database;
+    let dir = tempdir()?;
+    let db = dir.path().join("writer");
+    let reader = dir.path().join("reader");
+    init(&db)?;
+    Database::create_replica(&reader)?;
+    let writer = Server::start(&db)?;
+    let mut client = writer.client()?;
+    let source = writer.address.clone();
+    let replica = Server::launch(&["follow", path(&reader)?, "127.0.0.1:0", &source])?;
+    let mut reads = replica.client()?;
+    let await_head = |reads: &mut Client, tip: i64| -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let got = reads.call(json!({"op":"head","branch":0}))?;
+            if got == json!({"ok":tip}) {
+                return Ok(());
+            }
+            ensure!(Instant::now() < deadline, "last head {got}, expected {tip}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let request = json!({"op":"write","branch":0,"commands":[
+        {"op":"show","id":9,"title":"Night","capacity":5},
+        {"op":"buyer","id":10,"name":"Ada"},
+        {"op":"book","show":9,"buyer":10,"id":u64::MAX,"quantity":1}]});
+    let sale = client.call(request)?;
+    assert_eq!(sale["ok"][2]["version"], 3);
+    await_head(&mut reads, 3)?;
+    assert!(is_error(&reads.call(json!({"op":"fork","from":0}))?));
+    drop(client);
+    drop(writer);
+    assert_eq!(
+        reads.call(json!({"op":"receipt","version":3,"id":u64::MAX}))?["ok"],
+        sale["ok"][2]
+    );
+    let writer = Server::launch(&["serve", path(&db)?, &source])?;
+    let reply = writer
+        .client()?
+        .call(json!({"op":"write","branch":0,"commands":[
+        {"op":"book","show":9,"buyer":10,"id":1,"quantity":2}]}))?;
+    assert_eq!(reply["ok"][0]["outcome"]["decision"], "Limit");
+    await_head(&mut reads, 4)?;
+    assert_eq!(
+        reads.call(json!({"op":"at","version":4}))?["ok"],
+        reply["ok"][0]
+    );
+    Database::open(&reader)?.verify()
 }

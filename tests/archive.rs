@@ -155,3 +155,43 @@ fn replica_resumes_at_commit_boundaries_and_refuses_divergence() -> Result<()> {
     replica.verify()?;
     Ok(())
 }
+
+#[test]
+fn feed_checks_the_prefix_and_rolls_back_a_changed_commit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut source = Database::create(&dir.path().join("source"))?;
+    let mut other = Database::create(&dir.path().join("other"))?;
+    let path = dir.path().join("reader");
+    Database::create_replica(&path)?;
+    let mut reader = Database::open(&path)?;
+    source.write(
+        0,
+        &[Buyer {
+            id: 1,
+            name: "Ada".into(),
+        }],
+    )?;
+    other.write(
+        0,
+        &[Buyer {
+            id: 1,
+            name: "Sam".into(),
+        }],
+    )?;
+    let start = reader.replica_cursor()?;
+    let mut data = serde_json::to_value(source.next_commit(start)?.unwrap())?;
+    data["records"][0]["command"]["name"] = "changed".into();
+    assert!(reader.apply_commit(serde_json::from_value(data)?).is_err());
+    assert_eq!(reader.replica_cursor()?, start);
+    reader.apply_commit(source.next_commit(start)?.unwrap())?;
+    let after = reader.replica_cursor()?;
+    assert!(source.next_commit(after)?.is_none());
+    assert!(other.next_commit(after).is_err());
+    assert!(
+        reader
+            .apply_commit(source.next_commit(start)?.unwrap())
+            .is_err()
+    );
+    assert_eq!(reader.replica_cursor()?, after);
+    reader.verify()
+}

@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{fs::File, path::Path};
 
 mod archive;
+pub use archive::{Commit, Cursor};
 
 const FORMAT: &str = "yearwood/2 morrow-lang/1.1.0 book(int,int,int) fuel=1024";
 

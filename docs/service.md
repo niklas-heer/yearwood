@@ -51,3 +51,24 @@ If a request fails or panics, the worker drops its database handle and replies w
 - There is no authentication or encryption. Every local user who can reach the port can read and change the database.
 - The process runs until it is stopped. It has no graceful shutdown.
 - The tests cover process termination. Power loss remains untested.
+
+## Add a reader without sharing files
+
+Start a writer on a trusted machine. In this example, `app.db` is a relational file created with `yearwood init`.
+
+```sh
+yearwood serve app.db 127.0.0.1:7400
+```
+
+In another terminal, create an empty replica and start a read service. Use a different filename and listening port for each additional reader.
+
+```sh
+yearwood replica reader.db
+yearwood follow reader.db 127.0.0.1:7401 127.0.0.1:7400
+```
+
+The reader only opens its own file. It asks the writer for the next commit after its last version and SHA-256 digest. The writer checks that the digest matches its history. The reader checks the records and the next digest before committing them together. It serves the last committed version while catching up.
+
+The reader checks for changes every 250 ms when idle. After a disconnect it logs the failure and reconnects after one second. A different history stops progress. Compare branch heads before relying on a recent write. The listening address means the service is available, even if the source is offline.
+
+Each transfer carries one commit. Use [file sync](relational.md#serve-reads-from-another-file) to seed a large replica or copy commits over 4 MiB of stored payload or 8 MiB of JSON. Stop the follower before running file sync. A source must be a writer on a numeric loopback address. Only connect to a trusted local process. The digest cannot authenticate the writer.
