@@ -31,6 +31,10 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
             after: Option<String>,
             limit: Option<usize>,
         },
+        WriteOnce(yearwood::relational::WriteRequest),
+        Confirmed {
+            cursor: yearwood::relational::Cursor,
+        },
         Changes {
             after: yearwood::relational::Cursor,
         },
@@ -82,6 +86,8 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
             after.as_deref().unwrap_or(""),
             limit.unwrap_or(50),
         )?)?,
+        Operation::WriteOnce(request) => to_value(db.write_once(&request)?)?,
+        Operation::Confirmed { cursor } => to_value(db.confirmed(cursor)?)?,
         Operation::Changes { after } => to_value(db.next_commit(after)?)?,
         Operation::Head { branch } => to_value(db.head(branch)?)?,
         Operation::At { version } => to_value(db.at(version)?)?,

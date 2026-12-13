@@ -8,7 +8,7 @@ use std::collections::HashMap;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 #[cfg(feature = "sqlite")]
-pub use sqlite::{Commit, Cursor, Database};
+pub use sqlite::{Commit, Cursor, Database, WriteRequest};
 
 mod tables;
 use tables::TableHistory;
@@ -22,6 +22,12 @@ pub const MAX_BATCH: usize = 10_000;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    /// Written only by write_once. Clients cannot submit receipt records.
+    WriteReceipt {
+        id: u64,
+        expected: Version,
+        hash: [u8; 32],
+    },
     CreateTable {
         table: String,
         schema: Schema,
@@ -91,10 +97,12 @@ enum Key {
     Sold(u32),
     Owned(u32, u32),
     Request(u64),
+    Write(u64),
 }
 impl Record {
     fn keys(&self, mut add: impl FnMut(Key)) {
         match self.command {
+            Some(Command::WriteReceipt { id, .. }) => add(Key::Write(id)),
             Some(Command::Show { id, .. }) => add(Key::Show(id)),
             Some(Command::Buyer { id, .. }) => add(Key::Buyer(id)),
             Some(Command::Rule { .. }) => add(Key::Rule),
@@ -256,6 +264,7 @@ impl<'a> Batch<'a> {
     fn apply(&mut self, cmd: &Command) -> Result<Record> {
         let mut outcome = None;
         match cmd {
+            Command::WriteReceipt { .. } => anyhow::bail!("reserved write receipt"),
             Command::CreateTable { .. } | Command::Put { .. } | Command::Delete { .. } => {
                 self.tables
                     .validate(self.history, &mut self.lineage, self.base, cmd)?;
@@ -375,7 +384,7 @@ fn replay(
         ensure!(tip > base && tip > 0, "base is not an ancestor");
         let record = history.record(tip)?;
         if let Some(cmd) = record.command
-            && !matches!(cmd, Command::Rule { .. })
+            && !matches!(cmd, Command::Rule { .. } | Command::WriteReceipt { .. })
         {
             ensure!(commands.len() < MAX_BATCH - 1, "replay too large");
             commands.push(cmd);

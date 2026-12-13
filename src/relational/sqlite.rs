@@ -17,6 +17,7 @@ fn key_parts(key: Key) -> (u8, i64) {
         Key::Sold(id) => (4, id.into()),
         Key::Owned(show, buyer) => (5, (i64::from(show) << 32) | i64::from(buyer)),
         Key::Request(id) => (6, i64::from_le_bytes(id.to_le_bytes())),
+        Key::Write(id) => (7, i64::from_le_bytes(id.to_le_bytes())),
     }
 }
 
@@ -205,6 +206,16 @@ fn append(conn: &Connection, changes: &[Record], previous: [u8; 32]) -> Result<[
     Ok(digest)
 }
 
+/// One retry identity per branch, independent of individual booking IDs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteRequest {
+    pub branch: Version,
+    pub expected: Version,
+    pub id: u64,
+    pub commands: Vec<Command>,
+}
+
 pub struct Database {
     conn: Connection,
     uncertain: bool,
@@ -277,29 +288,88 @@ impl Database {
         }
         Ok(())
     }
+    fn transaction<T>(&mut self, apply: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        ensure!(!self.uncertain, "reopen after uncertain commit");
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(!tx.table_exists(None, "replica")?, "read-only replica");
+        let result = apply(&tx)?;
+        self.uncertain = true;
+        tx.commit()?;
+        self.uncertain = false;
+        Ok(result)
+    }
+
     fn commit(
         &mut self,
         branch: Option<Version>,
         from: Version,
         commands: &[Command],
     ) -> Result<(Version, Vec<Record>)> {
-        ensure!(!self.uncertain, "reopen after uncertain commit");
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure!(!tx.table_exists(None, "replica")?, "read-only replica");
-        let (last, digest) = cursor(&tx)?;
-        let base = match branch {
-            Some(b) => head(&tx, b)?,
-            None => from,
-        };
-        let (changes, replies) = plan(&*tx, last, base, branch, commands)?;
-        append(&tx, &changes, digest)?;
-        self.uncertain = true;
-        tx.commit()?;
-        self.uncertain = false;
-        Ok((branch.unwrap_or(last + 1), replies))
+        self.transaction(|tx| {
+            let (last, digest) = cursor(tx)?;
+            let base = match branch {
+                Some(b) => head(tx, b)?,
+                None => from,
+            };
+            let (changes, replies) = plan(tx, last, base, branch, commands)?;
+            append(tx, &changes, digest)?;
+            Ok((branch.unwrap_or(last + 1), replies))
+        })
     }
+
+    /// Check the branch head and append a durable receipt in the same transaction.
+    /// A matching retry returns its original commit even if the head has moved.
+    pub fn write_once(&mut self, request: &WriteRequest) -> Result<Cursor> {
+        let WriteRequest {
+            branch,
+            expected,
+            id,
+            ref commands,
+        } = *request;
+        ensure!(
+            (1..=MAX_BATCH).contains(&commands.len()),
+            "invalid batch size"
+        );
+        let mut hash = Sha256::new();
+        for cmd in commands {
+            let bytes = serde_json::to_vec(cmd)?;
+            hash.update(u64::try_from(bytes.len())?.to_le_bytes());
+            hash.update(bytes);
+        }
+        let receipt = Command::WriteReceipt {
+            id,
+            expected,
+            hash: hash.finalize().into(),
+        };
+        self.transaction(|tx| {
+            let base = head(tx, branch)?;
+            if let Some(old) = tx.local(branch, base, Key::Write(id))? {
+                ensure!(old.command == Some(receipt), "write ID conflict");
+                return Ok((old.version, archive::digest_at(tx, old.version)?));
+            }
+            ensure!(base == expected, "expected head {expected}, found {base}");
+            let (last, previous) = cursor(tx)?;
+            let (mut changes, _) = plan(tx, last, base, Some(branch), commands)?;
+            // A batch consisting entirely of booking retries has no new
+            // application records. Its receipt still advances this branch.
+            let version = changes
+                .last()
+                .map_or(last, |r| r.version)
+                .checked_add(1)
+                .context("version overflow")?;
+            changes.push(Record {
+                version,
+                branch,
+                parent: changes.last().map_or(base, |r| r.version),
+                command: Some(receipt),
+                outcome: None,
+            });
+            Ok((version, append(tx, &changes, previous)?))
+        })
+    }
+
     pub fn write(&mut self, branch: Version, commands: &[Command]) -> Result<Vec<Record>> {
         Ok(self.commit(Some(branch), 0, commands)?.1)
     }

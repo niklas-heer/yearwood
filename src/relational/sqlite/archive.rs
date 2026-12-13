@@ -12,7 +12,7 @@ fn read<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
     input.read_exact(&mut buffer)?;
     Ok(buffer)
 }
-fn digest_at(conn: &Connection, v: i64) -> Result<DigestBytes> {
+pub(super) fn digest_at(conn: &Connection, v: i64) -> Result<DigestBytes> {
     conn.prepare_cached("SELECT digest FROM commits WHERE tip=?")?
         .query_row([v], |row| row.get(0))
         .optional()?
@@ -275,6 +275,19 @@ impl Database {
         );
         ensure!(!self.uncertain, "reopen after uncertain commit");
         cursor(&self.conn)
+    }
+
+    /// A matching prefix stays confirmed after this replica advances.
+    pub fn confirmed(&self, (version, digest): Cursor) -> Result<bool> {
+        ensure!(version > 0, "expected a committed write");
+        if self.replica_cursor()?.0 < version {
+            return Ok(false);
+        }
+        ensure!(
+            digest_at(&self.conn, version)? == digest,
+            "history diverged at {version}"
+        );
+        Ok(true)
     }
 
     /// Return the next commit, or None at the head of the source.
