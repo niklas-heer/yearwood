@@ -41,6 +41,21 @@ The SQLite feature is on by default and needs a C compiler. Use `cargo build --l
 
 [SQLite WAL](https://sqlite.org/wal.html) permits one writer at a time per file. Processes sharing the WAL must run on one host. A server could own a file and batch requests. Replication across machines would need its own protocol. A cheap fork of four bytes tells us little about the cost of branching a database with many related tables.
 
+### Move a history between stores
+
+After running the demo, use the same shell to copy both branches into SQLite and back. The last command builds and runs the native reader without SQLite.
+
+```sh
+cargo run --locked -- to-sqlite "$work/show.yw" "$work/show.db"
+cargo run --locked -- to-log "$work/show.db" "$work/copy.yw"
+cmp "$work/show.yw" "$work/copy.yw"
+cargo run --locked --no-default-features -- inspect "$work/copy.yw" 12
+```
+
+Each transfer creates a new file and checks every version and branch head before making it visible. Import into SQLite reruns the two bundled rules and checks the results. Export to the native log copies recorded decisions. The demo log should come back byte for byte.
+
+Use small, complete histories on a local filesystem that supports hard links. Verification builds the native index in memory. Additional rule revisions and incomplete logs are rejected. This is an offline transfer experiment. It does not keep two live stores synchronized.
+
 ## Development
 
 With [mise](https://mise.jdx.dev/), review `mise.toml`, then run `mise trust`, `mise install` and `mise run check`. The same checks work directly with Cargo.

@@ -10,8 +10,12 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     const USAGE: &str =
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
+    #[cfg(feature = "sqlite")]
+    let usage = format!("{USAGE}\nyearwood to-sqlite LOG NEW_DB | to-log DB NEW_LOG");
+    #[cfg(not(feature = "sqlite"))]
+    let usage = USAGE;
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
-        println!("Yearwood · The database you won't outgrow.\n{USAGE}");
+        println!("Yearwood · The database you won't outgrow.\n{usage}");
         return Ok(());
     }
     match args.as_slice() {
@@ -33,7 +37,15 @@ fn main() -> Result<()> {
         [cmd] if cmd == "exhaustive" => exhaustive(),
         [cmd, n] if cmd == "sweep" => sweep(n.parse()?),
 
-        _ => bail!("{USAGE}"),
+        #[cfg(feature = "sqlite")]
+        [cmd, src, dest] if cmd == "to-sqlite" => {
+            yearwood::paged::to_sqlite(Path::new(src), Path::new(dest))
+        }
+        #[cfg(feature = "sqlite")]
+        [cmd, src, dest] if cmd == "to-log" => {
+            yearwood::paged::to_log(Path::new(src), Path::new(dest))
+        }
+        _ => bail!("{usage}"),
     }
 }
 

@@ -5,6 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 use std::{collections::BTreeMap, fs::File, path::Path};
 
+mod transfer;
+pub use transfer::{to_log, to_sqlite};
+
 const WIDTH: usize = 40;
 const BLOCK: usize = 96;
 pub type Id = i64;
@@ -190,6 +193,15 @@ impl Paged {
             )?;
             tx.commit()?;
         }
+        Self::open(conn)
+    }
+    fn read_only(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // Keep the catalog, block stream and branch heads on one snapshot.
+        conn.execute_batch("BEGIN")?;
+        Self::open(conn)
+    }
+    fn open(conn: Connection) -> Result<Self> {
         let blob: Vec<u8> =
             conn.query_row("SELECT rules FROM catalog WHERE format=1", [], |r| r.get(0))?;
         let rules: Catalog = serde_json::from_slice(&blob)?;
