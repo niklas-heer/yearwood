@@ -199,3 +199,37 @@ impl Database {
         Ok(())
     }
 }
+
+impl Database {
+    /// A replica accepts complete incoming commits only.
+    pub fn create_replica(path: &Path) -> Result<()> {
+        publish(path, |temp| {
+            let db = Self::create(temp)?;
+            db.conn
+                .execute_batch("CREATE TABLE replica(marker INTEGER)")?;
+            Ok(())
+        })
+    }
+
+    /// Pull a consistent prefix into a local follower. Return the number of
+    /// new records. On interruption the next pull resumes at a commit boundary.
+    pub fn sync(&self, replica: &mut Database) -> Result<i64> {
+        ensure!(
+            replica.conn.table_exists(None, "replica")?,
+            "destination must be a replica"
+        );
+        let tx = self.conn.unchecked_transaction()?;
+        ensure!(
+            !tx.table_exists(None, "replica")?,
+            "expected a writable source"
+        );
+        let end = cursor(&tx)?;
+        let start = cursor(&replica.conn)?;
+        ensure!(start.0 <= end.0, "source is behind replica");
+        batches(&tx, start, |records, digest| {
+            replica.receive(records, digest)
+        })?;
+        ensure!(cursor(&replica.conn)? == end, "replica changed during sync");
+        Ok(end.0 - start.0)
+    }
+}

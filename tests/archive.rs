@@ -91,3 +91,60 @@ fn corrupt_truncated_and_extended_archives_never_publish() -> Result<()> {
     assert_eq!(fs::read(path("restored-wal"))?, b"existing");
     Ok(())
 }
+
+#[test]
+fn replica_resumes_at_commit_boundaries_and_refuses_divergence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = |name: &str| dir.path().join(name);
+    let mut source = Database::create(&path("source"))?;
+    let mut other = Database::create(&path("other"))?;
+    Database::create_replica(&path("replica"))?;
+    let mut replica = Database::open(&path("replica"))?;
+    assert!(replica.fork(0).is_err());
+    assert!(source.sync(&mut other).is_err());
+    source.write(
+        0,
+        &[
+            Show {
+                id: 1,
+                title: "Night".into(),
+                capacity: 4,
+            },
+            Buyer {
+                id: 1,
+                name: "Ada".into(),
+            },
+        ],
+    )?;
+    assert_eq!(source.sync(&mut replica)?, 2);
+    assert_eq!(source.sync(&mut replica)?, 0);
+    assert!(other.sync(&mut replica).is_err());
+    other.fork(0)?;
+    other.fork(1)?;
+    assert!(other.sync(&mut replica).is_err());
+    source.write(
+        0,
+        &[Book {
+            id: 42,
+            show: 1,
+            buyer: 1,
+            quantity: 1,
+        }],
+    )?;
+    let b = source.replay(2, 3, ORIGINAL)?;
+    let conn = rusqlite::Connection::open(path("replica"))?;
+    conn.execute_batch("CREATE TRIGGER stop BEFORE INSERT ON facts WHEN NEW.v=6 BEGIN SELECT RAISE(ABORT,'interrupted'); END;")?;
+    assert!(source.sync(&mut replica).is_err());
+    drop(replica);
+    conn.execute_batch("DROP TRIGGER stop")?;
+    let mut replica = Database::open(&path("replica"))?;
+    assert_eq!(replica.head(0)?, 3);
+    assert!(replica.at(b).is_err());
+    assert_eq!(source.sync(&mut replica)?, 3);
+    assert_eq!(source.sync(&mut replica)?, 0);
+    assert_eq!(replica.head(b)?, 6);
+    assert_eq!(replica.receipt(6, 42)?, source.receipt(6, 42)?);
+    assert_eq!(replica.view(6, 1, 1)?, source.view(6, 1, 1)?);
+    replica.verify()?;
+    Ok(())
+}

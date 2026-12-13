@@ -281,6 +281,7 @@ impl Database {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(!tx.table_exists(None, "replica")?, "read-only replica");
         let (last, digest) = cursor(&tx)?;
         let base = match branch {
             Some(b) => head(&tx, b)?,

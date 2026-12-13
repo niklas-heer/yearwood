@@ -64,7 +64,7 @@ fn main() -> Result<()> {
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "sqlite")]
     let usage = format!(
-        "{USAGE}\nyearwood to-sqlite LOG NEW_DB | to-log DB NEW_LOG\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help"
+        "{USAGE}\nyearwood to-sqlite LOG NEW_DB | to-log DB NEW_LOG\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA"
     );
     #[cfg(not(feature = "sqlite"))]
     let usage = USAGE;
@@ -73,6 +73,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
     match args.as_slice() {
+        #[cfg(feature = "sqlite")]
+        [cmd, path] if cmd == "replica" => {
+            yearwood::relational::Database::create_replica(Path::new(path))
+        }
+        #[cfg(feature = "sqlite")]
+        [cmd, path, dest] if cmd == "sync" => {
+            use yearwood::relational::Database;
+            let source = Database::open(Path::new(path))?;
+            let mut replica = Database::open(Path::new(dest))?;
+            println!("{}", source.sync(&mut replica)?);
+            Ok(())
+        }
         #[cfg(feature = "sqlite")]
         [cmd, rest @ ..] if cmd == "s3" => {
             let status = std::process::Command::new("uv")
