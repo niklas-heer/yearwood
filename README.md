@@ -33,6 +33,14 @@ With seed 915 the first six requests let one buyer take all three seats. Version
 
 The demo refuses to overwrite a file. The native log records both rules, every request and its result, including declined sales. Reads reconstruct state from recorded results. The native reader builds an in-memory index proportional to the history.
 
+## Where SQLite fits
+
+The demo uses the native log. The [paged store](src/paged.rs) uses bundled SQLite for transactions, block lookup and branch heads. It stores a four-byte seat count alongside each receipt. Startup checks the last block and reads older blocks on demand. See the [Linux scale experiment](docs/scaling.md) for a reproducible workload and memory limits.
+
+The SQLite feature is on by default and needs a C compiler. Use `cargo build --locked --no-default-features` for the native log alone. Both formats are experimental.
+
+[SQLite WAL](https://sqlite.org/wal.html) permits one writer at a time per file. Processes sharing the WAL must run on one host. A server could own a file and batch requests. Replication across machines would need its own protocol. A cheap fork of four bytes tells us little about the cost of branching a database with many related tables.
+
 ## Development
 
 With [mise](https://mise.jdx.dev/), review `mise.toml`, then run `mise trust`, `mise install` and `mise run check`. The same checks work directly with Cargo.
@@ -42,6 +50,7 @@ cargo fmt --all -- --check
 cargo check --locked --all-targets --all-features
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
+cargo test --locked --no-default-features
 ```
 
 Run `cargo run --locked -- sweep 1000` to simulate 1,000 repeatable scenarios with partial writes, full disks and lost replies. The simulator checks retries against a separate list of seat owners. The tests also kill a writer and reopen the file. Power loss and simultaneous writers remain outside this model.

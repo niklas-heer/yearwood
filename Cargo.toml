@@ -8,15 +8,28 @@ license = "MIT"
 repository = "https://github.com/niklas-heer/yearwood"
 publish = false
 
+[features]
+default = ["sqlite"]
+sqlite = ["dep:rusqlite"]
+
+[[example]]
+name = "milestone"
+required-features = ["sqlite"]
+
 [dependencies]
 anyhow = "1"
 crc32fast = "1"
 morrow-lang = { version = "=1.1.0", default-features = false, features = ["compiler"] }
+rusqlite = { version = "=0.41.1", features = ["bundled"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
+sha2 = "0.11"
 tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [profile.release]
 overflow-checks = true

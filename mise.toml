@@ -8,6 +8,7 @@ run = [
   "cargo check --locked --all-targets --all-features",
   "cargo clippy --locked --all-targets --all-features -- -D warnings",
   "cargo test --locked --all-features",
+  "cargo test --locked --no-default-features",
 ]
 
 [tasks.clean-debug]
