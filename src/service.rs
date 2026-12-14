@@ -4,6 +4,7 @@
 //! Connection threads validate each line and wait for the worker's answer,
 //! which it sends only after `dispatch` has returned. See `docs/service.md`.
 
+mod access;
 mod tls;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
@@ -61,7 +62,7 @@ impl Updates {
     }
 }
 
-type Job = (String, SyncSender<Value>);
+type Job = (String, Option<Arc<access::Grant>>, SyncSender<Value>);
 
 /// Serve the database at `path` on a loopback `address` until the process ends.
 /// Prints the bound address on stdout once the database has opened.
@@ -86,6 +87,7 @@ pub(crate) fn serve_with(
         .with_context(|| format!("resolve {address}"))?
         .collect();
     let config = tls::server()?;
+    let policy = access::load(config.is_some())?;
     ensure!(
         !cluster || config.is_some(),
         "cluster service requires YEARWOOD_TLS_DIR"
@@ -124,9 +126,10 @@ pub(crate) fn serve_with(
         let jobs = jobs.clone();
         let updates = Arc::clone(&updates);
         let config = config.clone();
+        let policy = policy.clone();
         thread::spawn(move || {
             let _slot = slot;
-            let _ = connection(stream, &jobs, &updates, config);
+            let _ = connection(stream, &jobs, &updates, config, policy);
         });
     }
     Ok(())
@@ -140,11 +143,26 @@ fn start_worker(
     thread::Builder::new()
         .name("yearwood-database".into())
         .spawn(move || {
-            for (line, answer) in queue {
-                let result = catch_unwind(AssertUnwindSafe(|| dispatch(&mut db, &line)))
+            let started=Instant::now();
+            let (mut requests,mut errors,mut busy_us)=(0u64,0u64,0u128);
+            for (line, grant, answer) in queue {
+                let begin=Instant::now();
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let request:Value=serde_json::from_str(&line)?;
+                    if let Some(g)=&grant{ensure!(g.allows(&db,&request),"permission denied");}
+                    if request["op"]=="metrics"{
+                        return Ok(json!({"uptime_seconds":started.elapsed().as_secs(),"requests_total":requests,"errors_total":errors,"worker_microseconds_total":busy_us,"local_version":db.cursor()?.0}));
+                    }
+                    let mut value=dispatch(&mut db,&line)?;
+                    if let Some(g)=&grant{g.restrict(&request,&mut value);}
+                    Ok(value)
+                }))
                     .unwrap_or_else(|panic| {
                         Err(anyhow!("database worker panicked: {}", text(&*panic)))
                     });
+                requests+=1;
+                busy_us+=begin.elapsed().as_micros();
+                errors+=u64::from(result.is_err());
                 let reply = match result {
                     Ok(value) => json!({"ok":value}),
                     Err(e) => error(format!("{e:#}")),
@@ -160,10 +178,12 @@ fn connection(
     jobs: &SyncSender<Job>,
     updates: &Updates,
     config: Option<Arc<rustls::ServerConfig>>,
+    policy: Option<access::Policy>,
 ) -> Result<()> {
     stream.set_read_timeout(Some(IDLE))?;
     stream.set_write_timeout(Some(IDLE))?;
-    let mut reader = BufReader::new(tls::accept(stream, config)?);
+    let (wire, grant) = tls::accept(stream, config, policy)?;
+    let mut reader = BufReader::new(wire);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -177,13 +197,18 @@ fn connection(
         } else if line.trim_ascii().is_empty() {
             continue;
         } else {
-            answer(&line, jobs, updates)
+            answer(&line, jobs, updates, grant.clone())
         };
         send(reader.get_mut(), &reply)?;
     }
 }
 
-fn answer(line: &[u8], jobs: &SyncSender<Job>, updates: &Updates) -> Value {
+fn answer(
+    line: &[u8],
+    jobs: &SyncSender<Job>,
+    updates: &Updates,
+    grant: Option<Arc<access::Grant>>,
+) -> Value {
     let Ok(line) = std::str::from_utf8(line.trim_ascii()) else {
         return error("message is not UTF-8");
     };
@@ -197,12 +222,13 @@ fn answer(line: &[u8], jobs: &SyncSender<Job>, updates: &Updates) -> Value {
     } else {
         None
     };
-    let reply = dispatch_job(line, jobs);
+    let normalized = request.to_string();
+    let reply = dispatch_job(&normalized, jobs, grant.clone());
     if let Some(generation) = before
         && reply.get("ok").is_some_and(Value::is_null)
         && updates.wait(generation)
     {
-        return dispatch_job(line, jobs);
+        return dispatch_job(&normalized, jobs, grant);
     }
     if matches!(
         op,
@@ -214,9 +240,9 @@ fn answer(line: &[u8], jobs: &SyncSender<Job>, updates: &Updates) -> Value {
     reply
 }
 
-fn dispatch_job(line: &str, jobs: &SyncSender<Job>) -> Value {
+fn dispatch_job(line: &str, jobs: &SyncSender<Job>, grant: Option<Arc<access::Grant>>) -> Value {
     let (reply, answered) = mpsc::sync_channel(1);
-    match jobs.try_send((line.to_owned(), reply)) {
+    match jobs.try_send((line.to_owned(), grant, reply)) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => return error("service busy, retry later"),
         Err(TrySendError::Disconnected(_)) => return error("database worker stopped"),

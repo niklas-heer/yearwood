@@ -139,3 +139,62 @@ pub fn pricing(path: &Path, report: &Path) -> Result<()> {
     println!("{}", json!({"original":tip,"report":report,"scenarios":3}));
     Ok(())
 }
+
+/// Give the compiler and VM a private copy and no access to the original path.
+pub fn isolated(path: &Path, from: Version) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let archive = dir.path().join("archive");
+    let copy = dir.path().join("copy");
+    Database::open(path)?.export(&archive)?;
+    Database::restore(&archive, &copy)?;
+    std::fs::remove_file(archive)?;
+    let status = std::process::Command::new("/usr/bin/timeout")
+        .env_clear()
+        .args([
+            "-k",
+            "2",
+            "120",
+            "/usr/bin/prlimit",
+            "--as=1073741824",
+            "--cpu=30",
+            "--fsize=536870912",
+            "--nofile=64",
+            "--core=0",
+            "--",
+            "/usr/bin/bwrap",
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/usr/lib",
+            "/usr/lib",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib",
+            "/lib64",
+            "--dev",
+            "/dev",
+            "--ro-bind",
+        ])
+        .arg(std::env::current_exe()?)
+        .args(["/yearwood", "--bind"])
+        .arg(dir.path())
+        .args([
+            "/data",
+            "--chdir",
+            "/data",
+            "--",
+            "/yearwood",
+            "agent",
+            "/data/copy",
+        ])
+        .arg(from.to_string())
+        .status()
+        .context("agent-isolated requires Linux, timeout, prlimit and bubblewrap")?;
+    ensure!(status.success(), "isolated worker exited with {status}");
+    Ok(())
+}

@@ -51,14 +51,37 @@ pub fn server() -> Result<Option<Arc<ServerConfig>>> {
             .with_single_cert(id.certs, id.key)?,
     )))
 }
-pub fn accept(stream: TcpStream, config: Option<Arc<ServerConfig>>) -> Result<Box<dyn Wire>> {
-    match config {
-        Some(config) => Ok(Box::new(StreamOwned::new(
-            ServerConnection::new(config)?,
-            stream,
-        ))),
-        None => Ok(Box::new(stream)),
-    }
+type Session = (Box<dyn Wire>, Option<Arc<super::access::Grant>>);
+pub fn accept(
+    mut stream: TcpStream,
+    config: Option<Arc<ServerConfig>>,
+    policy: Option<super::access::Policy>,
+) -> Result<Session> {
+    use sha2::{Digest, Sha256};
+    let Some(config) = config else {
+        return Ok((Box::new(stream), None));
+    };
+    let mut conn = ServerConnection::new(config)?;
+    conn.complete_io(&mut stream)?;
+    let grant = if let Some(policy) = policy {
+        let cert = conn
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .ok_or_else(|| anyhow::anyhow!("no client certificate"))?;
+        let key: String = Sha256::digest(cert.as_ref())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Some(
+            policy
+                .get(&key)
+                .ok_or_else(|| anyhow::anyhow!("unlisted client"))?
+                .clone(),
+        )
+    } else {
+        None
+    };
+    Ok((Box::new(StreamOwned::new(conn, stream)), grant))
 }
 pub fn connect(stream: TcpStream) -> Result<Box<dyn Wire>> {
     let Some(id) = load()? else {

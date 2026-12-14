@@ -1,9 +1,11 @@
 """Check the real TLS listener, follower and commit client on loopback."""
 
 import argparse
+import hashlib
 import json
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 from pathlib import Path
@@ -54,6 +56,44 @@ def main(exe):
             assert response["confirmed_by"] in (first, second)
         for file in [db, a, b]:
             subprocess.run([exe, "verify", file], check=True)
+        acl = path / "permissions.json"
+        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert((path / "agent.crt").read_text())).hexdigest()
+        acl.write_text(
+            json.dumps({fingerprint: {"branches": [0], "read": ["sales"], "write": ["sales"], "monitor": True}})
+        )
+        setup = {
+            "op": "write",
+            "branch": 0,
+            "commands": [{"op": "create_table", "table": "sales", "schema": {"columns": {"n": "integer"}}}],
+        }
+        subprocess.run([exe, "run", db, json.dumps(setup)], check=True, capture_output=True)
+        with serve(exe, {**server, "YEARWOOD_ACL": str(acl)}, "serve", db, local) as address:
+            ctx = ssl.create_default_context(cafile=path / "ca.crt")
+            ctx.load_cert_chain(path / "agent.crt", path / "agent.key")
+            with (
+                socket.create_connection(("127.0.0.1", int(address.split(":")[1])), timeout=5) as raw,
+                ctx.wrap_socket(raw, server_hostname="127.0.0.1") as sock,
+                sock.makefile("rb") as stream,
+            ):
+
+                def request(op, **data):
+                    sock.sendall(json.dumps({"op": op, **data}).encode() + b"\n")
+                    return json.loads(stream.readline())
+
+                assert request("head", branch=0)["ok"] == 3
+                cmd = {"op": "put", "table": "sales", "key": "a", "values": {"n": 1}}
+                for forbidden in [dict(cmd, table="hidden"), {"op": "function", "name": "f", "source": "bad"}]:
+                    assert (
+                        "permission denied"
+                        in request("write_once", branch=0, id=2, expected=3, commands=[cmd, forbidden])["error"]
+                    )
+                assert request("write_once", branch=0, id=2, expected=3, commands=[cmd])["ok"][0] == 5
+                assert request("get", table="sales", version=5, key="a")["ok"]["command"]["values"] == {"n": 1}
+                assert "error" in request("range", table="sales", version=5, join={"table": "hidden"})
+                assert "error" in request("head", branch=1)
+                assert "error" in request("at", version=1)
+                assert request("metrics")["ok"]["errors_total"] == 5
+        print("Scoped table access and worker metrics passed")
         print("TLS peer authentication, replication and confirmed writes passed")
 
 

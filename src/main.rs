@@ -170,7 +170,7 @@ fn main() -> Result<()> {
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "disk")]
     let usage = format!(
-        "{USAGE}\nyearwood refunds DB CHECKPOINT FUNCTION CUSTOMER_COLUMN NEW_HTML\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM | agent-resume DB BRANCH\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood snapshot ADDRESS NEW_ARCHIVE [CURSOR] | export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood cluster CONFIG SHARD FILE JSON\nyearwood cluster-serve CONFIG SHARD REPLICA ADDRESS | cluster-call SCOPE ADDRESSES JSON"
+        "{USAGE}\nyearwood refunds DB CHECKPOINT FUNCTION CUSTOMER_COLUMN NEW_HTML\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM | agent-isolated DB FROM | agent-resume DB BRANCH\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood snapshot ADDRESS NEW_ARCHIVE [CURSOR] | export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood cluster CONFIG SHARD FILE JSON\nyearwood cluster-serve CONFIG SHARD REPLICA ADDRESS | cluster-call SCOPE ADDRESSES JSON"
     );
     #[cfg(not(feature = "disk"))]
     let usage = USAGE;
@@ -209,6 +209,10 @@ fn main() -> Result<()> {
         #[cfg(feature = "disk")]
         [cmd, path, branch] if cmd == "agent-resume" => {
             workbench::resume_agent(Path::new(path), branch.parse()?)
+        }
+        #[cfg(feature = "disk")]
+        [cmd, path, from] if cmd == "agent-isolated" => {
+            workbench::isolated(Path::new(path), from.parse()?)
         }
         #[cfg(feature = "disk")]
         [cmd, path, from] if cmd == "agent" => workbench::agent(Path::new(path), from.parse()?),

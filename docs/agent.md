@@ -55,3 +55,11 @@ Use the returned `version` as the `checkpoint` in an `impact` request. The [larg
 Use `{"op":"impact","checkpoint":253129,"limit":20}` with your own checkpoint number. A final table diff can hide a charge that another write replaced. Impact compares the original and replayed outputs of each cell call, map row and booking. For bookings it compares the sale decision. Use `at` for inventory totals and rule revisions.
 
 Each reply covers one checkpoint. It lists changed decisions and totals by function. Integer sums use decimal strings to preserve precision. When `next_offset` is present, repeat the request with that `offset` to see more changes. Count the totals only once per checkpoint. Follow `previous` until it is null, including across empty pages. The latest checkpoint comes first. The same operation works through the CLI, service and cluster client.
+
+## Run untrusted code on a disposable copy
+
+On Linux with user namespaces, bubblewrap, prlimit and GNU timeout, run `yearwood agent-isolated DB FROM`. Use the same JSON stream as `agent`. The operator exports and verifies a private copy before launching the worker. The agent can read **the entire copy**, including other branches. Give it only data it may see.
+
+The worker starts with an empty environment, isolated network and PID namespaces, read-only system libraries and a writable scratch directory. It has 30 CPU seconds, 120 seconds of wall time, a 1 GiB address space and a 512 MiB file limit. Startup fails if isolation cannot be established. Results leave through the terminal. The disposable branch disappears on exit and cannot be resumed. Treat the output as untrusted. This mode costs a full export and restore. Ordinary embedded calls and trusted service administrators still run code in process.
+
+Run `python3 -B tools/test_isolated.py target/release/yearwood` to check a Morrow call, a forbidden write scope and the original file.

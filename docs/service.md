@@ -102,3 +102,17 @@ When a reader catches up, the writer holds its empty `changes` reply for up to 2
 After a disconnect it logs the failure and reconnects after one second. A different history stops progress. Compare branch heads before relying on a recent write. The listening address means the service is available, even if the source is offline.
 
 Each transfer carries one commit. Use [file sync](relational.md#serve-reads-from-another-file) to seed a large replica or copy commits over 4 MiB of stored payload or 8 MiB of JSON. Stop the follower before running file sync. A source must be a writer on a numeric loopback address. Only connect to a trusted local process. The digest cannot authenticate the writer.
+
+## Restrict a client certificate
+
+Set `YEARWOOD_ACL` to a private JSON file when starting a TLS listener. The service reads it at startup. Keys are lowercase SHA-256 fingerprints of the client leaf certificate in DER form. To calculate one, run `openssl x509 -in identity.crt -outform DER | sha256sum`. Replace the example key.
+
+```json
+{"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef":{"branches":[0],"read":["sales"],"write":["sales"],"monitor":true}}
+```
+
+With a policy, unlisted clients cannot connect. A restricted client can ask for service identity and the head of a listed branch. Reads require a version on that branch. The read list covers schema, get, select and range, including the joined table. Computed rows omit function arguments. Writes use `write_once` with only put and delete commands on listed tables. One forbidden command denies the whole request. An explicit `{"admin":true}` grants full access, including replication, code installation and raw history. Without a policy every authenticated client retains that access. Restart listeners to change grants.
+
+A monitor can send `{"op":"metrics"}`. The response includes uptime, local commit version, completed request count, errors and total worker microseconds. Counters start at process launch and cover jobs that reached the worker. They exclude connection failures and malformed input. On a follower compare the local version with the writer's to measure lag. A cluster service reports its local cache and a read of a newer version may require a head request to refresh it first.
+
+Run `python3 -B tools/test_tls.py target/release/yearwood` to check authentication, access rules, counters and replication.
