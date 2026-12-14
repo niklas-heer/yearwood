@@ -1,6 +1,6 @@
 #![cfg(feature = "disk")]
 use anyhow::Result;
-use serde_json::{from_value, json};
+use serde_json::{from_value, json, to_value};
 use yearwood::relational::{Command, Database, Value};
 #[test]
 fn historical_join_survives_backfill_shadowing_and_restore() -> Result<()> {
@@ -51,14 +51,20 @@ fn historical_join_survives_backfill_shadowing_and_restore() -> Result<()> {
             json!({"version":version,"table":"sales","column":"price","lower":-10,"upper":10,"after":after,"limit":2,"join":{"column":"person","table":"people"}}),
         )
     };
-    assert_eq!(db.range(&query(6, json!(null))?)?["next"], json!([2, "c"]));
+    assert_eq!(
+        to_value(db.range(&query(6, json!(null))?)?.next)?,
+        json!([2, "c"])
+    );
     let page = db.range(&query(v, json!(null))?)?;
-    assert_eq!(page["rows"][0]["joined"]["name"], "A");
-    assert_eq!(page["next"], json!([-2, "b"]));
-    let more = db.range(&query(v, page["next"].clone())?)?;
-    assert_eq!(more["rows"].as_array().unwrap().len(), 1);
-    assert_eq!(more["rows"][0]["key"], "d");
-    assert!(more["rows"][0]["joined"].is_null());
+    assert_eq!(
+        page.rows[0].joined.as_ref().unwrap()["name"],
+        Value::Text("A".into())
+    );
+    assert_eq!(page.next, Some((Value::Integer(-2), "b".into())));
+    let more = db.range(&query(v, to_value(&page.next)?)?)?;
+    assert_eq!(more.rows.len(), 1);
+    assert_eq!(more.rows[0].key, "d");
+    assert!(more.rows[0].joined.is_none());
     db.verify()?;
     let archive = dir.path().join("backup");
     let dest = dir.path().join("new");
@@ -66,4 +72,83 @@ fn historical_join_survives_backfill_shadowing_and_restore() -> Result<()> {
     Database::restore(&archive, &dest)?;
     assert_eq!(Database::open(&dest)?.range(&query(v, json!(null))?)?, page);
     Ok(())
+}
+
+#[test]
+fn ordered_pages_match_a_sorted_model_through_nested_forks() -> Result<()> {
+    use std::collections::BTreeMap;
+    use yearwood::relational::RangeQuery;
+    let dir = tempfile::tempdir()?;
+    let mut db = Database::create(&dir.path().join("index"))?;
+    let schema = json!({"columns":{"n":"integer"},"indexes":["n"]});
+    db.write(
+        0,
+        &[from_value(
+            json!({"op":"create_table","table":"t","schema":schema}),
+        )?],
+    )?;
+    let mut model = BTreeMap::new();
+    let mut branch = 0;
+    for round in 0..5 {
+        let mut changes = vec![];
+        if round == 1 {
+            changes.push(from_value(
+                json!({"op":"alter_table","table":"t","schema":schema}),
+            )?);
+        }
+        for i in 0..101 {
+            if round > 0 && (i + round) % 3 == 0 {
+                continue;
+            }
+            let key = format!("item-{i}");
+            if round > 0 && i % 5 == 0 && model.remove(&key).is_some() {
+                changes.push(Command::Delete {
+                    table: "t".into(),
+                    key,
+                });
+                continue;
+            }
+            let n = match i {
+                0 => i64::MIN,
+                100 => i64::MAX,
+                _ => (i * 31 + round) % 11 - 5,
+            };
+            model.insert(key.clone(), n);
+            changes.push(from_value(
+                json!({"op":"put","table":"t","key":key,"values":{"n":n}}),
+            )?);
+        }
+        db.write(branch, &changes)?;
+        let version = db.head(branch)?;
+        let mut expected: Vec<_> = model.iter().map(|(key, n)| (*n, key.clone())).collect();
+        expected.sort();
+        let mut query = RangeQuery {
+            version,
+            table: "t".into(),
+            column: "n".into(),
+            lower: Value::Integer(i64::MIN),
+            upper: Value::Integer(i64::MAX),
+            limit: Some(7),
+            join: None,
+            after: None,
+        };
+        let mut actual = vec![];
+        loop {
+            let page = db.range(&query)?;
+            for row in page.rows {
+                let Value::Integer(n) = row.values["n"] else {
+                    unreachable!()
+                };
+                actual.push((n, row.key));
+            }
+            assert!(actual.len() <= expected.len());
+            if page.next.is_none() {
+                break;
+            }
+            query.after = page.next;
+        }
+        assert_eq!(actual, expected);
+        branch = db.fork(version)?;
+    }
+    db.verify()
 }

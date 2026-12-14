@@ -35,7 +35,7 @@ At version 5, `get` returns `null`. Version 4 still returns the complete record,
 - Table and column names take 1 to 64 ASCII letters, digits or `_` characters. A primary key takes 1 to 256 UTF-8 bytes. The key is separate from the columns.
 - Declare 1 to 64 columns of type `text`, `boolean` or signed 64-bit `integer`. Every `put` inserts or replaces one complete row. Its compact JSON command can use up to 32 KiB. A missing row on `delete`, a type mismatch or a duplicate table aborts the batch.
 - Use `select` without a filter to list rows in key order by UTF-8 bytes. A filter matches one indexed column by exact value. Each page contains up to `limit` records (1 to 256, default 50). Pass the returned `next` as `after` with the same version and filter. Stop when `next` is null.
-- Schemas and index declarations stay fixed. There are no joins between user tables, range filters or unique secondary indexes. [Morrow functions](functions.md) can read cells across tables and update existing rows.
+- Use [schema changes and indexed joins](#change-a-schema-and-join-older-rows) on the disk store. Only primary keys enforce uniqueness. [Morrow functions](functions.md) can read cells across tables and update existing rows.
 
 redb stores pointers to row versions for each primary key and indexed value. Reads merge candidate keys from each ancestor up to its fork point, then check the latest visible row. Many edits to the same values can make a short page expensive. The in-memory model scans history. Restore and replication rebuild indexes from the commands. Run `yearwood verify DB` to check every pointer.
 
@@ -63,4 +63,4 @@ Reads at the new version fill in missing values. Earlier versions and sibling br
 {"op":"range","version":9,"table":"sales","column":"price","lower":-10,"upper":100,"join":{"column":"person","table":"people"},"limit":20}
 ```
 
-The bounds are inclusive. Equal values sort by primary key. Pass the returned `next` pair as `after` at the same version until it returns null. The optional left join looks up a text key in the other table at that version. A missing match gives `joined: null`. A table with only its original equality indexes scans the chosen index. Apply `alter_table` with the same schema to enable ordered seeks.
+Rust callers pass a `RangeQuery` to `Database::range` and receive a `RangePage` of typed rows. The bounds are inclusive. Equal values sort by primary key. Pass the returned `next` pair as `after` at the same version until it returns null. The optional left join looks up a text key in the other table at that version. A missing match gives `joined: null`. A table with only its original equality indexes scans the chosen index. Apply `alter_table` with the same schema to enable ordered seeks.

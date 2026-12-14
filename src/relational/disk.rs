@@ -19,7 +19,7 @@ mod archive;
 mod codec;
 mod impact;
 mod query;
-pub use query::{Join, RangeQuery};
+pub use query::{Join, JoinedRow, RangePage, RangeQuery};
 mod replay;
 pub use archive::{Commit, Cursor};
 use codec::*;

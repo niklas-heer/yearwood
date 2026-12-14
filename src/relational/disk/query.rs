@@ -45,7 +45,7 @@ pub(super) fn index(
     Ok(())
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct RangeQuery {
     pub version: Version,
@@ -57,16 +57,28 @@ pub struct RangeQuery {
     pub limit: Option<usize>,
     pub join: Option<Join>,
 }
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Join {
     pub column: String,
     pub table: String,
 }
 
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct RangePage {
+    pub rows: Vec<JoinedRow>,
+    pub next: Option<(Value, String)>,
+}
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct JoinedRow {
+    pub key: String,
+    pub values: Row,
+    pub joined: Option<Row>,
+}
+
 impl Database {
     /// Inclusive range, then primary key. A missing right-hand row yields null.
-    pub fn range(&self, q: &RangeQuery) -> Result<serde_json::Value> {
+    pub fn range(&self, q: &RangeQuery) -> Result<RangePage> {
         let limit = q.limit.unwrap_or(50);
         ensure!((1..=256).contains(&limit), "limit must be 1 to 256");
         let s = self.snapshot()?;
@@ -98,7 +110,13 @@ impl Database {
         } else {
             q.column.clone()
         };
-        let lo = if built { ordered(&q.lower) } else { vec![] };
+        // Seek past every posting of the last returned (value, primary key).
+        // Legacy JSON values are not in comparison order, so scan those.
+        let (lo, start_key, start_version) = match &q.after {
+            Some((v, k)) if built && v >= &q.lower => (ordered(v), k.as_str(), Version::MAX),
+            _ if built => (ordered(&q.lower), "", 0),
+            _ => (vec![], "", 0),
+        };
         let hi = ordered(&q.upper);
         let mut rows = BTreeMap::new();
         let mut depth = 0;
@@ -106,7 +124,7 @@ impl Database {
             depth += 1;
             for entry in s
                 .postings
-                .range((b, t, col.as_str(), lo.as_slice(), "", 0)..)?
+                .range((b, t, col.as_str(), lo.as_slice(), start_key, start_version)..)?
             {
                 let (p, _) = entry?;
                 let (branch, table, c, bytes, k, version) = p.value();
@@ -129,17 +147,15 @@ impl Database {
                 if q.after.as_ref().is_some_and(|a| &key <= a) {
                     continue;
                 }
-                rows.insert(key, row.clone());
+                let complete = built
+                    && rows.len() > limit
+                    && rows.last_key_value().is_some_and(|(last, _)| last <= &key);
+                if complete {
+                    break;
+                }
+                rows.insert(key, row);
                 if rows.len() > limit + 1 {
                     rows.pop_last();
-                }
-                if built
-                    && rows.len() > limit
-                    && rows
-                        .last_key_value()
-                        .is_some_and(|((x, k2), _)| (x, k2.as_str()) <= (value, k))
-                {
-                    break;
                 }
             }
         }
@@ -161,8 +177,15 @@ impl Database {
             } else {
                 None
             };
-            results.push(serde_json::json!({"key":key,"values":values,"joined":joined}));
+            results.push(JoinedRow {
+                key,
+                values: values.clone(),
+                joined,
+            });
         }
-        Ok(serde_json::json!({"rows":results,"next":next}))
+        Ok(RangePage {
+            rows: results,
+            next,
+        })
     }
 }
