@@ -231,8 +231,16 @@ impl Database {
 
 #[derive(Serialize, Deserialize)]
 pub struct Commit {
-    records: Vec<Record>,
-    digest: DigestBytes,
+    pub(super) records: Vec<Record>,
+    pub(super) digest: DigestBytes,
+}
+impl Commit {
+    pub fn cursor(&self) -> Result<Cursor> {
+        Ok((
+            self.records.last().context("empty commit")?.version,
+            self.digest,
+        ))
+    }
 }
 pub type Cursor = (Version, DigestBytes);
 

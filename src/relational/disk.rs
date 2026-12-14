@@ -222,6 +222,11 @@ pub struct WriteRequest {
     pub commands: Vec<Command>,
 }
 
+pub enum Proposal {
+    Existing(Cursor),
+    New(Commit),
+}
+
 /// Clone the handle to share one open database across threads.
 #[derive(Clone)]
 pub struct Database {
@@ -370,6 +375,36 @@ impl Database {
     /// Check the branch head and append a durable receipt in the same transaction.
     /// A matching retry returns its original commit even if the head has moved.
     pub fn write_once(&mut self, request: &WriteRequest) -> Result<Cursor> {
+        self.transaction(|s, tx| {
+            ensure!(!s.replica, "read-only replica");
+            match Self::prepare(s, request)? {
+                Proposal::Existing(cursor) => Ok(cursor),
+                Proposal::New(commit) => append(tx, s, &commit.records),
+            }
+        })
+    }
+
+    /// The empty history shared by all files of this format.
+    pub fn genesis_cursor() -> Cursor {
+        (0, genesis())
+    }
+    /// The latest global commit boundary, including commits on other branches.
+    pub fn cursor(&self) -> Result<Cursor> {
+        self.snapshot()?.cursor()
+    }
+
+    /// Plan against a replica without modifying it. The coordinator must
+    /// compare the full previous cursor before publishing this proposal.
+    pub fn propose(&self, request: &WriteRequest, base: Cursor) -> Result<Proposal> {
+        let s = self.snapshot()?;
+        ensure!(
+            s.replica && s.cursor()? == base,
+            "expected a synchronized replica"
+        );
+        Self::prepare(&s, request)
+    }
+
+    fn prepare(tx: &Snapshot, request: &WriteRequest) -> Result<Proposal> {
         let WriteRequest {
             branch,
             expected,
@@ -391,32 +426,36 @@ impl Database {
             expected,
             hash: hash.finalize().into(),
         };
-        self.transaction(|tx, write| {
-            ensure!(!tx.replica, "read-only replica");
-            let base = tx.head(branch)?;
-            if let Some(old) = tx.local(branch, base, Key::Write(id))? {
-                ensure!(old.command == Some(receipt), "write ID conflict");
-                return Ok((old.version, tx.digest(old.version)?));
-            }
-            ensure!(base == expected, "expected head {expected}, found {base}");
-            let (last, _) = tx.cursor()?;
-            let (mut changes, _) = plan(tx, last, base, Some(branch), commands)?;
-            // A batch consisting entirely of booking retries has no new
-            // application records. Its receipt still advances this branch.
-            let version = changes
-                .last()
-                .map_or(last, |r| r.version)
-                .checked_add(1)
-                .context("version overflow")?;
-            changes.push(Record {
-                version,
-                branch,
-                parent: changes.last().map_or(base, |r| r.version),
-                command: Some(receipt),
-                outcome: None,
-            });
-            append(write, tx, &changes)
-        })
+        let base = tx.head(branch)?;
+        if let Some(old) = tx.local(branch, base, Key::Write(id))? {
+            ensure!(old.command == Some(receipt), "write ID conflict");
+            return Ok(Proposal::Existing((old.version, tx.digest(old.version)?)));
+        }
+        ensure!(base == expected, "expected head {expected}, found {base}");
+        let (last, _) = tx.cursor()?;
+        let (mut changes, _) = plan(tx, last, base, Some(branch), commands)?;
+        // A batch consisting entirely of booking retries has no new
+        // application records. Its receipt still advances this branch.
+        let version = changes
+            .last()
+            .map_or(last, |r| r.version)
+            .checked_add(1)
+            .context("version overflow")?;
+        changes.push(Record {
+            version,
+            branch,
+            parent: changes.last().map_or(base, |r| r.version),
+            command: Some(receipt),
+            outcome: None,
+        });
+        let mut hash = Sha256::new().chain_update(tx.cursor()?.1);
+        for r in &changes {
+            hash_record(&mut hash, r, &encode(r)?)?;
+        }
+        Ok(Proposal::New(Commit {
+            records: changes,
+            digest: hash.finalize().into(),
+        }))
     }
 
     pub fn write(&mut self, branch: Version, commands: &[Command]) -> Result<Vec<Record>> {

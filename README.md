@@ -23,10 +23,11 @@ Open `refunds.html` in a browser. Pick a discount to see exactly which orders wo
 - [Create a shop and replay bookings](docs/relational.md) through the embedded Rust API or the JSON CLI.
 - [Run a writer and local read replicas](docs/service.md) with the same executable.
 - [Retry an atomic batch and wait for a second copy](docs/coordination.md).
+- [Coordinate authenticated writes across shards](docs/cluster.md) with etcd.
 - [Export and restore a history](docs/relational.md#archive-and-verify-a-history) or [test a local S3 backup](docs/s3.md).
 - [Reproduce the 100-million-request run](docs/scaling.md#relational-workload) under a 256 MB memory limit.
 
-Use trusted local processes and synthetic data. The server has no authentication. Reads can lag on replicas. Each file has one writer, and there is no automatic failover.
+Use trusted local processes and synthetic data. Each file has one writer. Local replicas can lag. Cluster mode uses mutual TLS and etcd elections.
 
 See the [design decisions](decisions/) for the reasoning behind the project.
 

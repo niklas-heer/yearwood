@@ -107,3 +107,32 @@ fn confirmation_requires_a_replica_with_an_identical_prefix() -> Result<()> {
     assert!(replica.write_once(&request(1)).is_err());
     replica.verify()
 }
+
+#[test]
+fn proposals_are_invisible_until_committed_and_stale_cursors_fail() -> Result<()> {
+    use yearwood::relational::Proposal;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mirror");
+    Database::create_replica(&path)?;
+    let mut replica = Database::open(&path)?;
+    let base = replica.cursor()?;
+    let Proposal::New(commit) = replica.propose(&request(1), base)? else {
+        panic!("new request")
+    };
+    let Proposal::New(stale) = replica.propose(&request(2), base)? else {
+        panic!("new request")
+    };
+    assert_eq!(replica.head(0)?, 0);
+    drop(replica);
+    replica = Database::open(&path)?;
+    assert_eq!(replica.cursor()?, base);
+    let next = commit.cursor()?;
+    replica.apply_commit(commit)?;
+    assert!(replica.apply_commit(stale).is_err());
+    assert!(replica.propose(&request(2), base).is_err());
+    let Proposal::Existing(receipt) = replica.propose(&request(1), next)? else {
+        panic!("expected retry")
+    };
+    assert_eq!(receipt, next);
+    replica.verify()
+}

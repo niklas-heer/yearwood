@@ -7,6 +7,8 @@ use yearwood::{
 };
 
 #[cfg(feature = "disk")]
+mod cluster;
+#[cfg(feature = "disk")]
 mod service;
 #[cfg(feature = "disk")]
 mod workbench;
@@ -148,7 +150,7 @@ fn main() -> Result<()> {
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "disk")]
     let usage = format!(
-        "{USAGE}\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON"
+        "{USAGE}\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood cluster CONFIG SHARD FILE JSON"
     );
     #[cfg(not(feature = "disk"))]
     let usage = USAGE;
@@ -157,6 +159,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     match args.as_slice() {
+        #[cfg(feature = "disk")]
+        [cmd, config, shard, path, input] if cmd == "cluster" => {
+            cluster::run(config, shard, Path::new(path), input)
+        }
         #[cfg(feature = "disk")]
         [cmd, path, report] if cmd == "pricing" => {
             workbench::pricing(Path::new(path), Path::new(report))
