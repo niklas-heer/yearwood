@@ -36,7 +36,15 @@ def main():
     lines = ["yearwood_up 0"]
     try:
         metrics = scrape(args.host, args.port)
-        fields = ("local_version", "uptime_seconds", "requests_total", "errors_total", "worker_microseconds_total")
+        fields = (
+            "local_version",
+            "uptime_seconds",
+            "requests_total",
+            "errors_total",
+            "worker_microseconds_total",
+            "write_groups_total",
+            "grouped_requests_total",
+        )
         lines = ["yearwood_up 1"] + [f"yearwood_{key} {int(metrics[key])}" for key in fields]
     finally:
         lines.append(f"yearwood_scrape_timestamp_seconds {int(time.time())}")

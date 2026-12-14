@@ -232,7 +232,15 @@ fn project(
 }
 
 fn append(tx: &WriteTransaction, snap: &Snapshot, records: &[Record]) -> Result<Cursor> {
-    let (last, previous) = snap.cursor()?;
+    append_after(tx, snap, records, snap.cursor()?)
+}
+
+fn append_after(
+    tx: &WriteTransaction,
+    snap: &Snapshot,
+    records: &[Record],
+    (last, previous): Cursor,
+) -> Result<Cursor> {
     let Some(tip) = records.last() else {
         return Ok((last, previous));
     };
@@ -279,6 +287,11 @@ pub struct WriteRequest {
     pub expected: Version,
     pub id: u64,
     pub commands: Vec<Command>,
+}
+
+enum Prepared {
+    Retry(Cursor),
+    New(Vec<Record>),
 }
 
 pub enum Proposal {
@@ -369,11 +382,15 @@ impl Database {
         let snapshot = self.snapshot()?;
         let result = apply(&snapshot, &tx)?;
         drop(snapshot);
+        self.finish(tx)?;
+        Ok(result)
+    }
+    fn finish(&self, tx: WriteTransaction) -> Result<()> {
         if let Err(e) = tx.commit() {
             self.uncertain.store(true, Ordering::Release);
             return Err(e.into());
         }
-        Ok(result)
+        Ok(())
     }
     pub fn head(&self, b: i64) -> Result<i64> {
         self.snapshot()?.head(b)
@@ -434,13 +451,44 @@ impl Database {
     /// Check the branch head and append a durable receipt in the same transaction.
     /// A matching retry returns its original commit even if the head has moved.
     pub fn write_once(&mut self, request: &WriteRequest) -> Result<Cursor> {
-        self.transaction(|s, tx| {
-            ensure!(!s.replica, "read-only replica");
-            match Self::prepare(s, request)? {
-                Proposal::Existing(cursor) => Ok(cursor),
-                Proposal::New(commit) => append(tx, s, &commit.records),
-            }
-        })
+        self.write_group(std::slice::from_ref(request))?
+            .pop()
+            .context("missing write result")?
+    }
+
+    /// Share a durable flush across independent branch writes. The outer
+    /// error covers storage failures. Inner results preserve request order.
+    /// Each branch may occur only once because all plans see the same snapshot.
+    pub fn write_group(&mut self, requests: &[WriteRequest]) -> Result<Vec<Result<Cursor>>> {
+        let mut branches = std::collections::HashSet::new();
+        ensure!(
+            (1..=64).contains(&requests.len())
+                && requests.iter().all(|r| branches.insert(r.branch)),
+            "expected 1 to 64 distinct branches"
+        );
+        let tx = self.engine.begin_write()?;
+        let snap = self.snapshot()?;
+        ensure!(!snap.replica, "read-only replica");
+        let start = snap.cursor()?;
+        let mut cursor = start;
+        let mut replies = Vec::with_capacity(requests.len());
+        for request in requests {
+            replies.push(match Self::prepare(&snap, request, cursor.0) {
+                Err(error) => Err(error),
+                Ok(Prepared::Retry(old)) => Ok(old),
+                Ok(Prepared::New(records)) => {
+                    cursor = append_after(&tx, &snap, &records, cursor)?;
+                    Ok(cursor)
+                }
+            });
+        }
+        drop(snap);
+        if cursor == start {
+            tx.abort()?;
+        } else {
+            self.finish(tx)?;
+        }
+        Ok(replies)
     }
 
     /// The empty history shared by all files of this format.
@@ -460,10 +508,13 @@ impl Database {
             s.replica && s.cursor()? == base,
             "expected a synchronized replica"
         );
-        Self::prepare(&s, request)
+        match Self::prepare(&s, request, base.0)? {
+            Prepared::Retry(cursor) => Ok(Proposal::Existing(cursor)),
+            Prepared::New(records) => Ok(Proposal::New(Self::seal(&s, records)?)),
+        }
     }
 
-    fn prepare(tx: &Snapshot, request: &WriteRequest) -> Result<Proposal> {
+    fn prepare(tx: &Snapshot, request: &WriteRequest, last: Version) -> Result<Prepared> {
         let WriteRequest {
             branch,
             expected,
@@ -488,10 +539,9 @@ impl Database {
         let base = tx.head(branch)?;
         if let Some(old) = tx.local(branch, base, Key::Write(id))? {
             ensure!(old.command == Some(receipt), "write ID conflict");
-            return Ok(Proposal::Existing((old.version, tx.digest(old.version)?)));
+            return Ok(Prepared::Retry((old.version, tx.digest(old.version)?)));
         }
         ensure!(base == expected, "expected head {expected}, found {base}");
-        let (last, _) = tx.cursor()?;
         let (mut changes, _) = plan(tx, last, base, Some(branch), commands)?;
         // A batch consisting entirely of booking retries has no new
         // application records. Its receipt still advances this branch.
@@ -507,7 +557,7 @@ impl Database {
             command: Some(receipt),
             outcome: None,
         });
-        Ok(Proposal::New(Self::seal(tx, changes)?))
+        Ok(Prepared::New(changes))
     }
     fn seal(tx: &Snapshot, changes: Vec<Record>) -> Result<Commit> {
         let mut hash = Sha256::new().chain_update(tx.cursor()?.1);

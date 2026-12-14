@@ -136,3 +136,58 @@ fn proposals_are_invisible_until_committed_and_stale_cursors_fail() -> Result<()
     assert_eq!(receipt, next);
     replica.verify()
 }
+
+#[test]
+fn shared_flush_preserves_individual_history_and_retry_boundaries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = |name: &str| dir.path().join(name);
+    let mut grouped = Database::create(&path("grouped"))?;
+    let mut single = Database::create(&path("single"))?;
+    for db in [&mut grouped, &mut single] {
+        db.fork(0)?;
+        db.fork(1)?;
+    }
+    let root = request(9);
+    let child = WriteRequest {
+        branch: 1,
+        expected: 1,
+        ..root.clone()
+    };
+    let grandchild = WriteRequest {
+        branch: 2,
+        expected: 2,
+        ..root.clone()
+    };
+    let rejected = WriteRequest {
+        expected: 99,
+        ..child.clone()
+    };
+    let inputs = [root.clone(), rejected, grandchild.clone()];
+    let replies = grouped.write_group(&inputs)?;
+    for (reply, batch) in replies.into_iter().zip(&inputs) {
+        let reference = single.write_once(batch);
+        if batch.branch == 1 {
+            assert!(reference.is_err() && reply.is_err());
+        } else {
+            assert_eq!(reply?, reference?);
+        }
+    }
+    assert_eq!(grouped.head(1)?, 1);
+    assert!(
+        grouped
+            .write_group(&[child.clone(), child.clone()])
+            .is_err()
+    );
+    let mut replies = grouped
+        .write_group(&[root.clone(), child.clone(), grandchild.clone()])?
+        .into_iter();
+    for req in [root, child, grandchild] {
+        assert_eq!(replies.next().unwrap()?, single.write_once(&req)?);
+    }
+    grouped.verify()?;
+    for (db, archive) in [(&grouped, "g"), (&single, "s")] {
+        db.export(&path(archive))?;
+    }
+    assert_eq!(std::fs::read(path("g"))?, std::fs::read(path("s"))?);
+    Ok(())
+}

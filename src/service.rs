@@ -62,7 +62,36 @@ impl Updates {
     }
 }
 
-type Job = (String, Option<Arc<access::Grant>>, SyncSender<Value>);
+struct Job {
+    request: Value,
+    grant: Option<Arc<access::Grant>>,
+    answer: SyncSender<Value>,
+}
+impl Job {
+    fn authorize(&self, db: &Database) -> Result<()> {
+        if let Some(g) = &self.grant {
+            ensure!(g.allows(db, &self.request), "permission denied");
+        }
+        Ok(())
+    }
+    fn reply(self, result: Result<Value>, stats: &mut Stats) {
+        stats.requests += 1;
+        stats.errors += u64::from(result.is_err());
+        let reply = match result {
+            Ok(value) => json!({"ok":value}),
+            Err(e) => error(format!("{e:#}")),
+        };
+        let _ = self.answer.send(reply);
+    }
+}
+#[derive(Default)]
+struct Stats {
+    requests: u64,
+    errors: u64,
+    busy_us: u128,
+    write_groups: u64,
+    grouped_requests: u64,
+}
 
 /// Serve the database at `path` on a loopback `address` until the process ends.
 /// Prints the bound address on stdout once the database has opened.
@@ -97,7 +126,7 @@ pub(crate) fn serve_with(
         "{address} is not a loopback address; the service only listens locally"
     );
     let listener = TcpListener::bind(&addresses[..]).with_context(|| format!("bind {address}"))?;
-    let jobs = start_worker(db, dispatch)?;
+    let jobs = start_worker(db, dispatch, !cluster)?;
     start()?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}", listener.local_addr()?)?;
@@ -135,42 +164,108 @@ pub(crate) fn serve_with(
     Ok(())
 }
 
+fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(f))
+        .unwrap_or_else(|panic| Err(anyhow!("database worker panicked: {}", text(&*panic))))
+}
+
 fn start_worker(
     mut db: Database,
     mut dispatch: impl FnMut(&mut Database, &str) -> Result<Value> + Send + 'static,
+    local: bool,
 ) -> Result<SyncSender<Job>> {
     let (jobs, queue) = mpsc::sync_channel::<Job>(QUEUE);
     thread::Builder::new()
         .name("yearwood-database".into())
         .spawn(move || {
-            let started=Instant::now();
-            let (mut requests,mut errors,mut busy_us)=(0u64,0u64,0u128);
-            for (line, grant, answer) in queue {
-                let begin=Instant::now();
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    let request:Value=serde_json::from_str(&line)?;
-                    if let Some(g)=&grant{ensure!(g.allows(&db,&request),"permission denied");}
-                    if request["op"]=="metrics"{
-                        return Ok(json!({"uptime_seconds":started.elapsed().as_secs(),"requests_total":requests,"errors_total":errors,"worker_microseconds_total":busy_us,"local_version":db.cursor()?.0}));
-                    }
-                    let mut value=dispatch(&mut db,&line)?;
-                    if let Some(g)=&grant{g.restrict(&request,&mut value);}
-                    Ok(value)
-                }))
-                    .unwrap_or_else(|panic| {
-                        Err(anyhow!("database worker panicked: {}", text(&*panic)))
+            let started = Instant::now();
+            let mut stats = Stats::default();
+            let mut pending = None;
+            while let Some(job) = pending.take().or_else(|| queue.recv().ok()) {
+                let begin = Instant::now();
+                if local && job.request["op"] == "write_once" {
+                    pending = write_ready(&mut db, job, &queue, &mut stats);
+                } else {
+                    let result = guarded(|| {
+                        job.authorize(&db)?;
+                        if job.request["op"] == "metrics" {
+                            return Ok(json!({
+                                "uptime_seconds":started.elapsed().as_secs(),
+                                "requests_total":stats.requests,
+                                "errors_total":stats.errors,
+                                "worker_microseconds_total":stats.busy_us,
+                                "write_groups_total":stats.write_groups,
+                                "grouped_requests_total":stats.grouped_requests,
+                                "local_version":db.cursor()?.0
+                            }));
+                        }
+                        let mut value = dispatch(&mut db, &job.request.to_string())?;
+                        if let Some(g) = &job.grant {
+                            g.restrict(&job.request, &mut value);
+                        }
+                        Ok(value)
                     });
-                requests+=1;
-                busy_us+=begin.elapsed().as_micros();
-                errors+=u64::from(result.is_err());
-                let reply = match result {
-                    Ok(value) => json!({"ok":value}),
-                    Err(e) => error(format!("{e:#}")),
-                };
-                let _ = answer.send(reply);
+                    job.reply(result, &mut stats);
+                }
+                stats.busy_us += begin.elapsed().as_micros();
             }
         })?;
     Ok(jobs)
+}
+
+// Drain only ready requests. Never wait for more work or cross a read,
+// a same-branch dependency, or a coordinator operation.
+fn write_ready(
+    db: &mut Database,
+    first: Job,
+    queue: &mpsc::Receiver<Job>,
+    stats: &mut Stats,
+) -> Option<Job> {
+    let mut pending = Some(first);
+    let mut jobs = Vec::new();
+    let mut writes = Vec::new();
+    let mut branches = std::collections::HashSet::new();
+    for _ in 0..QUEUE {
+        let Some(mut job) = pending.take().or_else(|| queue.try_recv().ok()) else {
+            break;
+        };
+        if job.request["op"] != "write_once" || !branches.insert(job.request["branch"].as_i64()) {
+            pending = Some(job);
+            break;
+        }
+        let request = guarded(|| {
+            job.authorize(db)?;
+            job.request
+                .as_object_mut()
+                .context("missing request")?
+                .remove("op");
+            Ok(serde_json::from_value::<WriteRequest>(job.request.take())?)
+        });
+        match request {
+            Ok(request) => {
+                writes.push(request);
+                jobs.push(job);
+            }
+            Err(e) => job.reply(Err(e), stats),
+        }
+    }
+    if !writes.is_empty() {
+        stats.write_groups += 1;
+        stats.grouped_requests += writes.len() as u64;
+        match guarded(|| db.write_group(&writes)) {
+            Ok(replies) => {
+                for (job, result) in jobs.into_iter().zip(replies) {
+                    job.reply(result.map(|cursor| json!(cursor)), stats);
+                }
+            }
+            Err(e) => {
+                for job in jobs {
+                    job.reply(Err(anyhow!("{e:#}")), stats);
+                }
+            }
+        }
+    }
+    pending
 }
 
 fn connection(
@@ -222,13 +317,12 @@ fn answer(
     } else {
         None
     };
-    let normalized = request.to_string();
-    let reply = dispatch_job(&normalized, jobs, grant.clone());
+    let reply = dispatch_job(&request, jobs, grant.clone());
     if let Some(generation) = before
         && reply.get("ok").is_some_and(Value::is_null)
         && updates.wait(generation)
     {
-        return dispatch_job(&normalized, jobs, grant);
+        return dispatch_job(&request, jobs, grant);
     }
     if matches!(
         op,
@@ -240,9 +334,17 @@ fn answer(
     reply
 }
 
-fn dispatch_job(line: &str, jobs: &SyncSender<Job>, grant: Option<Arc<access::Grant>>) -> Value {
+fn dispatch_job(
+    request: &Value,
+    jobs: &SyncSender<Job>,
+    grant: Option<Arc<access::Grant>>,
+) -> Value {
     let (reply, answered) = mpsc::sync_channel(1);
-    match jobs.try_send((line.to_owned(), grant, reply)) {
+    match jobs.try_send(Job {
+        request: request.clone(),
+        grant,
+        answer: reply,
+    }) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => return error("service busy, retry later"),
         Err(TrySendError::Disconnected(_)) => return error("database worker stopped"),

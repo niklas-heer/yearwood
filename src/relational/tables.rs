@@ -160,7 +160,9 @@ impl TableHistory for Memory {
                 && let Some((t, k)) = r.row_address()
                 && t == q.table
                 && k > after
-                && r.matches(None)
+                // An absent column can acquire a default in a later schema.
+                && r.values().is_some_and(|row|q.filter.is_none_or(|f|
+                    row.get(&f.column).is_none_or(|value|value==&f.value)))
             {
                 keys.insert(k);
             }

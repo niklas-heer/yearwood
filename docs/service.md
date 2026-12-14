@@ -118,3 +118,11 @@ A monitor can send `{"op":"metrics"}`. The response includes uptime, local commi
 Run `python3 -B tools/test_tls.py target/release/yearwood` to check authentication, access rules, counters and replication.
 
 For a Prometheus node exporter textfile collector, schedule `python3 tools/metrics.py 127.0.0.1 7400 /path/to/collector/yearwood.prom` under the collector account. Use the same TLS environment as the client. The script replaces the file atomically and reports `yearwood_up 0` on connection failure. Alert on a missing file or stale `yearwood_scrape_timestamp_seconds` too.
+
+## Share disk flushes across writers
+
+The local service collects consecutive `write_once` requests already waiting in its queue. Each group can contain up to 64 distinct branches. A read or a repeated branch ends the group. The service never waits for more clients to join. Cluster writes continue to use their coordinator.
+
+Each request retains its own version, digest and retry receipt. Branches see their own parents. A rejected request creates no records. Successful requests share one durable file commit before any success reply. After an uncertain reply, retry using the original request. A group of retries alone requires no disk flush.
+
+Embedded writers can call `Database::write_group`. The outer result reports storage failures. Inner results follow request order. The service exposes `write_groups_total` and `grouped_requests_total` to measure group size. Counts include retries and planning failures.
