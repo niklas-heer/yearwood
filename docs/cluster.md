@@ -142,6 +142,14 @@ The service catches up before announcing its address. Current heads and writes r
 
 The service accepts the [JSON line protocol](service.md#protocol) with cluster operations. Run `seed` and `placement` directly as the operator. Run [online backup](s3.md#back-up-a-running-writer) from a local client with its own certificate. For a remote service, bind an explicit interface and use the matching IP address in the certificate. Keep the listener on a trusted network. Automated tests use loopback.
 
+## Measure coordinator requests
+
+Each gateway keeps an authenticated connection to the coordinator. It checks the cluster ID on that connection before sending a mutation and validates each response. A lost transaction reply leaves the result uncertain. Retry with the original ID and body.
+
+Run `python3 -B tools/cluster_scale.py "$(command -v etcd)" target/release/yearwood`. You can supply several binaries. Each uses a fresh history on the same three-member group. One authenticated client asks for the current head and then submits conditional writes. The script discards ten warmups per operation, times 100 requests and checks retry receipts outside the timed interval.
+
+In one local run, reusing connections reduced median head latency from 3.72 to 1.66 ms. Median write latency fell from 26.42 to 17.48 ms. The corresponding p95s fell from 5.14 to 2.76 ms and from 52.99 to 31.41 ms. The baseline was `22c41d0`. All processes shared a host with another storage test.
+
 ## Recover a coordinated history
 
 Use `cluster-backup` to capture a shard, an `@tenant` or a `+partitioned` database while clients keep writing. This operator command includes the coordinator's retry receipts and the contents of referenced commit objects. For partitioned tables it also saves pins, branch mappings and replay progress. It leaves out credentials, unused objects and unrelated tenants.

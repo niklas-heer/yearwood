@@ -69,11 +69,13 @@ impl Plan<'_> {
         let table = q["table"].as_str().context("missing table")?;
         let limit = serde_json::from_value::<Option<usize>>(q["limit"].clone())?.unwrap_or(50);
         ensure!((1..=256).contains(&limit), "limit must be 1 to 256");
-        let mut snapshot: Vec<Cursor> = match q.get("snapshot") {
-            Some(token) => serde_json::from_value(token.clone())?,
-            None => Vec::new(),
+        let mut snapshot: Vec<Cursor> = match (q.get("at"), q.get("snapshot")) {
+            (Some(id), None) => self.pin(id.as_u64().context("invalid pin ID")?)?,
+            (None, Some(token)) => serde_json::from_value(token.clone())?,
+            (None, None) => Vec::new(),
+            _ => bail!("supply either a pin ID or snapshot"),
         };
-        let pinned = q.get("snapshot").is_some();
+        let pinned = q.get("snapshot").is_some() || q.get("at").is_some();
         let n = self.bases.len();
         ensure!(!pinned || snapshot.len() == n, "invalid scan snapshot");
         let mut rows = BTreeMap::new();
@@ -85,10 +87,7 @@ impl Plan<'_> {
                 snapshot.push(db.branch_cursor(branch)?);
             }
             let cursor = snapshot[i];
-            ensure!(
-                db.confirmed(cursor)? && db.at(cursor.0)?.branch == branch,
-                "wrong scan branch or version"
-            );
+            check_branch(&db, cursor, branch)?;
             let page = db.select(
                 cursor.0,
                 table,
@@ -130,10 +129,14 @@ impl Plan<'_> {
         let commands = distribute(actions, n)?;
         let mut parts = vec![];
         for (i, commands) in commands.into_iter().enumerate() {
+            let db = self.db(i)?;
             if commands.is_empty() {
+                ensure!(
+                    db.head(self.branch.local[i])? == expected[i],
+                    "expected head differs on partition {i}"
+                );
                 continue;
             }
-            let db = self.db(i)?;
             let batch = WriteRequest {
                 branch: self.branch.local[i],
                 expected: expected[i],
@@ -222,6 +225,17 @@ impl Plan<'_> {
         publish["descriptor"] = json!(descriptor);
         Ok(parts)
     }
+}
+
+fn check_branch(db: &Database, cursor: Cursor, branch: Version) -> Result<()> {
+    check_pin(db, cursor)?;
+    let owner = if cursor.0 == 0 {
+        0
+    } else {
+        db.at(cursor.0)?.branch
+    };
+    ensure!(owner == branch, "wrong snapshot branch");
+    Ok(())
 }
 
 fn check_pin(db: &Database, cursor: Cursor) -> Result<()> {
@@ -335,8 +349,17 @@ pub fn partition(config: &str, name: &str, cache: &Path, input: &str) -> Result<
             let key = q["key"].as_str().context("missing key")?;
             let i = route(key, n);
             let db = plan.db(i)?;
+            let branch = plan.branch.local[i];
+            let version = match q.get("at") {
+                Some(id) => {
+                    let cursor = plan.pin(id.as_u64().context("invalid pin ID")?)?[i];
+                    check_branch(&db, cursor, branch)?;
+                    cursor.0
+                }
+                None => db.head(branch)?,
+            };
             return Ok(json!(db.get(
-                db.head(plan.branch.local[i])?,
+                version,
                 q["table"].as_str().context("missing table")?,
                 key
             )?));
@@ -348,7 +371,11 @@ pub fn partition(config: &str, name: &str, cache: &Path, input: &str) -> Result<
             publish["reply"] = json!({"snapshot":plan.heads()?});
             vec![]
         }
-        "transact" => plan.transact(&q, id)?,
+        "transact" => {
+            // An expected head also protects a partition read by the caller.
+            publish["guard"] = json!(plan.bases);
+            plan.transact(&q, id)?
+        }
         "fork" | "start_replay" | "resume_replay" => plan.branch_op(&q, id, &mut publish)?,
         _ => bail!("unknown partition operation"),
     };

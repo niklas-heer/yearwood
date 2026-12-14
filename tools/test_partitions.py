@@ -73,6 +73,12 @@ def exercise(root, exe, east, west):
     scan = {"op": "scan", "table": "accounts"}
     original = run(scan)
     assert original["rows"] == {"a": {"balance": 50}, "d": {"balance": 50}}
+    # A decision based on an outdated balance in a read-only partition must fail.
+    partial = transfer(21, 51)
+    partial["commands"] = partial["commands"][:1]
+    for stale in ([2, 3], [3, 2]):
+        run({**partial, "expected": stale}, fail=True)
+    assert run(scan) == original
     page = run({**scan, "limit": 1})
     assert page["next"] == "a"
     invalid = transfer(2, 10)
@@ -140,11 +146,17 @@ def replay_test(call):
     for i in [3, 4]:
         call({"op": "transact", "id": i, "expected": call(head), "commands": [change("a", "a"), change("d", "d")]})
     assert call(pin) == base
+    pinned = call({**scan, "at": 2})
+    assert pinned["snapshot"] == base["snapshot"]
+    assert pinned["rows"] == {"a": {"amount": 10}, "d": {"amount": 10}}
+    assert call({"op": "get", "table": "orders", "key": "a", "at": 2})["command"]["values"] == {"amount": 10}
+    call({**scan, "at": 2, "snapshot": base["snapshot"]}, fail=True)
     call({"op": "pin", "id": 5})
     original = call(scan)
     assert all(row["amount"] == 40 for row in original["rows"].values())
     fork = {"op": "fork", "id": 6, "from": 2}
     assert call(fork) == call(fork, cache="other")
+    call({**scan, "branch": 6, "at": 2}, fail=True)
     call(
         {
             "op": "transact",

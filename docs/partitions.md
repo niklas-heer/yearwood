@@ -12,9 +12,11 @@ yearwood partition config.json demo cache '{"op":"transact","id":2,"expected":[3
 yearwood partition config.json demo cache '{"op":"get","table":"accounts","key":"d"}'
 ```
 
-The two keys hash to different partitions. After the first transaction each partition holds a table definition, one row and a receipt. Its version is 3. Use `{"op":"state"}` to see current placement and versions. A null tip means version zero. Supply one expected version per partition. The transaction checks the partitions it writes. Reuse an ID only to retry the same request. The response maps affected partitions to their committed version and digest.
+The two keys hash to different partitions. After the first transaction each partition holds a table definition, one row and a receipt. Its version is 3. Use `{"op":"state"}` to see current placement and versions. A null tip means version zero. Supply one expected version per partition. The transaction checks every expected head, including partitions you read without changing. Publication also checks that no partition moved or received another commit during planning. This can cause retries even on disjoint writes. Reuse an ID only to retry the same request. The response maps affected partitions to their committed version and digest.
 
-A scan captures all tips in one directory transaction. To continue, pass its `next` key as `after` with the original `snapshot` array. Use the complete array unchanged. The client checks individual commit digests. Mixing tokens from different scans can combine versions that never existed together.
+Use a [pin](#branch-and-replay-a-whole-partitioned-table) for stable reads across requests. Pass its ID as `at` on each `get` or `scan` on the same branch. For example, after pinning the accounts table at ID 3, use `{"op":"scan","table":"accounts","at":3,"limit":1}`. To continue, supply the returned `next` as `after` and keep `at` unchanged.
+
+A scan without a pin captures all tips in one directory transaction. To continue, pass its `next` key as `after` with the original `snapshot` array. Use the complete array unchanged. The client checks individual commit digests. Mixing tokens from different scans can combine versions that never existed together.
 
 ## Move data
 
@@ -24,7 +26,7 @@ The client copies and checks immutable payloads, then changes the home only if t
 
 ## What commits and what can fail
 
-The Rust planner validates the entire request locally. It broadcasts schema commands and routes put and delete by the first eight SHA-256 bytes of the key, interpreted as a big-endian integer modulo the partition count. Each affected group stores a content-addressed commit. The client checks the stored payload before asking the directory to publish all new tips, successor references and the transaction receipt in one conditional operation.
+The Rust planner validates the entire request locally. It broadcasts schema commands. For put and delete, it reads the first eight SHA-256 bytes of the key as a big-endian integer. The remainder after division by the partition count selects the partition. Each affected group stores a content-addressed commit. The client checks the stored payload before asking the directory to publish all new tips, successor references and the transaction receipt in one conditional operation.
 
 A failed comparison or interrupted upload can leave unused payloads. Old copies stay in storage. Plan for that space. If the reply is lost, retry the same transaction. An unavailable directory blocks new work. A lost storage group can prevent recovery of its rows. Back up every group and the directory. This mode stores up to 768 KiB per partition commit in etcd. Separate tenant databases still have independent transaction boundaries.
 
@@ -47,4 +49,4 @@ Install a [Morrow function](functions.md) in a transaction. The client sends its
 
 Pin the source before and after the commands you want to recompute. Pass the two pin IDs to `start_replay` as `from` and `tip` along with an unused `id` and a replacement function. That ID names the replay branch. Use `{"op":"resume_replay","branch":8,"id":9,"limit":100}` with your branch number. Each new page needs a fresh ID. Retry a lost response with its original ID, even if another client has advanced further.
 
-The coordinator publishes each page and its receipt together. Reads and ordinary writes on the new branch stay blocked until every partition is ready. This prevents a reader seeing half a recalculation. The [test](../tools/test_partitions.py) runs two successive multiplications on two keys, changes the factor from two to three and resumes with a fresh cache. Both amounts change from 40 to 90 on the fork.
+The coordinator publishes each page and its receipt together. Reads and ordinary writes on the new branch stay blocked until every partition is ready. This prevents a reader seeing half a recalculation. The [test](../tools/test_partitions.py) runs two successive multiplications on two keys. It changes the factor from two to three and resumes with a fresh cache. Both amounts change from 40 to 90 on the fork.

@@ -108,25 +108,40 @@ class Shard:
             if addr.scheme != "https" or not addr.hostname or addr.username or addr.path not in ("", "/"):
                 raise ValueError("expected an HTTPS endpoint")
         self.tip = self.key("tip")
+        self.connection = None
 
     def key(self, suffix):
         return encode((self.prefix + suffix).encode())
 
     def request(self, method, data):
-        # Never replay a mutation against a different cluster. Check the
-        # destination on the same connection before submitting a transaction.
-        for endpoint in self.endpoints:
-            connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, context=self.tls, timeout=3)
+        # Reuse only a socket whose previous response identified this cluster.
+        # Each transport processes one request at a time.
+        cached, self.connection = self.connection, None
+        for endpoint in [None, *self.endpoints]:
+            if endpoint is None:
+                if cached is None or cached.sock is None:
+                    continue
+                connection = cached
+            else:
+                connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, context=self.tls, timeout=3)
+            submitted = False
             try:
                 if method == "txn":
-                    self.post(connection, "range", {"key": self.tip})
                     if connection.sock is None:
-                        raise OSError("endpoint closed before transaction")
-                return self.post(connection, method, data)
-            except (OSError, http.client.HTTPException):
-                continue
+                        self.post(connection, "range", {"key": self.tip})
+                        if connection.sock is None:
+                            raise OSError("endpoint closed before transaction")
+                    submitted = any("request_put" in op for op in data.get("success", []))
+                result = self.post(connection, method, data)
+                if connection.sock is not None:
+                    self.connection = connection
+                return result
+            except (OSError, http.client.HTTPException) as error:
+                if submitted:
+                    raise RuntimeError("transaction outcome unknown, retry the same request") from error
             finally:
-                connection.close()
+                if connection is not self.connection:
+                    connection.close()
         raise RuntimeError("no healthy authenticated endpoint")
 
     def post(self, connection, method, data):
@@ -341,7 +356,11 @@ class Partitions:
             after = base["tip"][0] if base["tip"] else 0
             edge = self.key(f"edge/{i}/{after}")
             digest = self.stage(base["home"], part["commit"])
-            checks.extend([check(key, base), check(edge)])
+            if "guard" not in msg:
+                checks.append(check(key, base))
+            elif msg["guard"][i] != base:
+                raise ValueError("inconsistent partition base")
+            checks.append(check(edge))
             writes.extend([entry(key, {**base, "tip": tip}), entry(edge, {"end": tip[0], "digest": digest})])
             tips[str(i)] = tip
         tips = msg.get("reply", tips)
