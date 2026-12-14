@@ -55,7 +55,7 @@ Successful writes return a [retry receipt](coordination.md). If a response goes 
 
 The client reads the shard tip, catches up its replica and checks the requested branch head before planning. It sends an [etcd transaction](https://etcd.io/docs/v3.6/learning/api/#transaction) that compares the previous tip and checks that no successor exists. The transaction writes the complete commit and new tip together. A lost comparison causes a refresh. The local file stays unchanged until the client learns of a committed decision. Independent clients can recover the same prefix without rerunning Morrow.
 
-- Add shards by assigning independent databases to separate groups in the configuration. Choose a shard directly or use [tenant placement](#place-independent-histories-automatically). Branch IDs, receipts and transactions stay inside it. There are no cross-shard transactions or automatic moves.
+- Add shards by assigning independent databases to separate groups in the configuration. Choose a shard directly or use [tenant placement](#place-independent-histories-automatically). Branch IDs, receipts and transactions stay inside it. For atomic writes and automatic moves across groups, create a [partitioned database](partitions.md).
 - The default transport needs Python 3 and limits an inline commit to 768 KiB of compact JSON before base64 encoding. Large embedded commits may exceed this limit. Test seeding before switching clients.
 - By default the entire history occupies space in etcd as well as local replicas. [Object storage](#keep-large-commits-in-object-storage) limits etcd growth to references and receipts. Monitor the backend quota. The 100-million-request embedded measurement does not establish cluster capacity.
 - The client checks certificates and cluster identity. It assumes administrators preserve the shard keys and never roll the cluster back under active clients. Protect and back up the authoritative group. A local archive recovers a known prefix only.
@@ -113,7 +113,7 @@ The test seeds a commit larger than the inline limit, corrupts it, removes it an
 
 ## Serve a shard to application clients
 
-Run two Yearwood services on separate replica files. Only the services need the cluster configuration and etcd keys. Give each service and client its own [TLS identity](service.md#authenticate-connections). Both `cluster-serve` and `cluster-call` require mutual TLS. Use a dedicated certificate authority for the applications that can read and write this history. Anyone holding a trusted client certificate can submit changes and read all versions through this service.
+Run two Yearwood services on separate replica files. Only the services need the cluster configuration and etcd keys. Give each service and client its own [TLS identity](service.md#authenticate-connections). Both `cluster-serve` and `cluster-call` require mutual TLS. Use a dedicated certificate authority for the applications that can read and write this history. Without a [certificate policy](service.md#restrict-a-client-certificate), every trusted client can submit changes and read all versions.
 
 ```sh
 yearwood replica primary.db

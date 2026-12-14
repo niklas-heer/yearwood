@@ -289,3 +289,6 @@ pub fn serve(config: String, shard: String, path: &Path, address: &str) -> Resul
         || Ok(()),
     )
 }
+
+mod partition;
+pub use partition::partition;

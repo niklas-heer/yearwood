@@ -12,7 +12,7 @@ The [relational workload](docs/relational.md) links shows, buyers and bookings. 
 
 Run `mise run showcase` from a trusted checkout with the [build tools](#development) and Python 3.11 or later. Open the printed HTML path to review 100,001 orders and download the affected customers as CSV. The [roadmap](docs/roadmap.md) shows how to test all eight stages.
 
-The development build reports `0.2.0-dev`. Build from source for agent replay, customer reports, live backups and cluster endpoints. Upgrade all readers before writing a map. The published 0.1.0 binary cannot read those records.
+The development build reports `0.2.0-dev`. Build from source for agent replay, customer reports, live backups and cluster endpoints. Upgrade all readers before writing maps, schema changes or transaction checks. The published 0.1.0 binary cannot read those records.
 
 ## Install 0.1.0
 
@@ -38,6 +38,7 @@ You can also [replay 100 million orders](docs/pricing.md) and export customer re
 - [Run a writer and local read replicas](docs/service.md) with the same executable.
 - [Retry an atomic batch and wait for a second copy](docs/coordination.md).
 - [Coordinate authenticated writes across shards](docs/cluster.md) with etcd. [Try two service endpoints](docs/cluster.md#serve-a-shard-to-application-clients) for automatic client failover.
+- [Update rows on separate storage groups atomically](docs/partitions.md) and move partitions as capacity changes.
 - [Export and restore a history](docs/relational.md#archive-and-verify-a-history) or [back up a live writer to S3](docs/s3.md).
 - [Reproduce the 100-million-request run](docs/scaling.md#relational-workload) under a 256 MB memory limit.
 

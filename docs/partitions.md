@@ -1,0 +1,31 @@
+# Split one table across storage groups
+
+Use `yearwood partition` for a new database whose rows need to live on different groups. A client can update keys on several groups in one transaction. Use [cluster mode](cluster.md) for a single branchable history. The two modes have separate namespaces.
+
+Configure two groups and a directory as in [tenant placement](cluster.md#place-independent-histories-automatically). For this example use `"directory":"east"` and `"placement":["east","west"]`. Give each client its own cache directory. Clients need direct, trusted access to the configured etcd groups.
+
+```sh
+yearwood partition config.json demo cache '{"op":"create","count":2}'
+yearwood partition config.json demo cache '{"op":"transact","id":1,"expected":[0,0],"commands":[{"op":"create_table","table":"accounts","schema":{"columns":{"balance":"integer"}}},{"op":"put","table":"accounts","key":"a","values":{"balance":50}},{"op":"put","table":"accounts","key":"d","values":{"balance":50}}]}'
+yearwood partition config.json demo cache '{"op":"scan","table":"accounts"}'
+yearwood partition config.json demo cache '{"op":"transact","id":2,"expected":[3,3],"commands":[{"op":"put","table":"accounts","key":"a","values":{"balance":40}},{"op":"put","table":"accounts","key":"d","values":{"balance":60}}]}'
+yearwood partition config.json demo cache '{"op":"get","table":"accounts","key":"d"}'
+```
+
+The two keys hash to different partitions. After the first transaction each partition holds a table definition, one row and a receipt. Its version is 3. Use `{"op":"state"}` to see current placement and versions. A null tip means version zero. Supply one expected version per partition. The transaction checks the partitions it writes. Reuse an ID only to retry the same request. The response maps affected partitions to their committed version and digest.
+
+A scan captures all tips in one directory transaction. To continue, pass its `next` key as `after` with the original `snapshot` array. Use the complete array unchanged. The client checks individual commit digests. Mixing tokens from different scans can combine versions that never existed together.
+
+## Move data
+
+The partition count stays fixed from 1 to 32. The client uses rendezvous hashing to place each partition. Change the placement list to add or drain a storage group. Keep the old credentials and endpoints available during the move. Run `yearwood partition config.json demo cache '{"op":"rebalance"}'` or enable `"auto_rebalance":true` for migration on the next state lookup. Keep placement settings consistent across clients.
+
+The client copies and checks immutable payloads, then changes the home only if the previous home, epoch and tip still match. A competing write or move may require a retry. Each move increments the epoch. Old readers can finish on the previous group while it remains available. Check the new state and rebuild an empty cache before retiring a group. Keep the directory running.
+
+## What commits and what can fail
+
+The Rust planner validates the entire request locally. It broadcasts schema commands and routes put and delete by the first eight SHA-256 bytes of the key, interpreted as a big-endian integer modulo the partition count. Each affected group stores a content-addressed commit. The client checks the stored payload before asking the directory to publish all new tips, successor references and the transaction receipt in one conditional operation.
+
+A failed comparison or interrupted upload can leave unused payloads. Old copies stay in storage. Plan for that space. If the reply is lost, retry the same transaction. An unavailable directory blocks new work. A lost storage group can prevent recovery of its rows. Back up every group and the directory. This mode stores up to 768 KiB per partition commit in etcd. It supports table commands on branch zero. Existing independent tenant histories, Morrow calls and forks stay outside this transaction protocol.
+
+Run `python3 -B tools/test_partitions.py target/release/yearwood "$(command -v etcd)"` to exercise two three-member groups. The test races competing transfers, loses quorum, checks a historical scan, migrates a partition and recovers with its former group offline.

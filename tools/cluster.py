@@ -195,7 +195,147 @@ class Shard:
         raise ValueError("unknown cluster operation")
 
 
+def entry(key, value):
+    return {"request_put": {"key": key, "value": encode(canonical(value))}}
+
+
+def check(key, value=None):
+    if value is None:
+        return {"key": key, "result": "EQUAL", "target": "VERSION", "version": "0"}
+    return {"key": key, "result": "EQUAL", "target": "VALUE", "value": encode(canonical(value))}
+
+
+class Partitions:
+    def __init__(self, path, name):
+        self.path = path
+        config = json.loads(path.read_text())
+        self.shards = config["shards"]
+        self.pool = sorted(set(config["placement"]))
+        self.automatic = config.get("auto_rebalance") is True
+        self.name = valid_name(name)
+        directory = config["directory"]
+        self.router = Shard(path, directory, self.shards[directory], directory=True)
+        self.prefix = f"/yearwood-partitions/{self.name}/"
+        self.clients = {}
+        self.layout = self.key("count")
+
+    def key(self, suffix):
+        return encode((self.prefix + suffix).encode())
+
+    def home(self, i):
+        if not self.pool:
+            raise ValueError("empty placement pool")
+        name = max(
+            self.pool, key=lambda group: hashlib.sha256(f"{self.name}/{i}/{valid_name(group)}".encode()).digest()
+        )
+        return {"group": name, "cluster": str(self.shards[name]["cluster_id"])}
+
+    def client(self, home):
+        group = home["group"]
+        if group not in self.clients:
+            self.clients[group] = Shard(self.path, group, self.shards[group])
+        client = self.clients[group]
+        if client.cluster != home["cluster"]:
+            raise ValueError("partition cluster identity changed")
+        return client
+
+    def cas(self, checks, writes):
+        return self.router.request("txn", {"compare": checks, "success": writes}).get("succeeded", False)
+
+    def state(self):
+        n = self.router.read(self.layout)
+        if type(n) is not int or not 1 <= n <= 32:
+            raise ValueError("create the partitioned database first")
+        reads = [{"request_range": {"key": self.key(f"part/{i}")}} for i in range(n)]
+        response = self.router.request("txn", {"success": reads})
+        return [
+            json.loads(base64.b64decode(r["response_range"]["kvs"][0]["value"], validate=True))
+            for r in response["responses"]
+        ]
+
+    def fetch(self, home, digest):
+        data = self.client(home).read(self.key("data/" + digest))
+        if data is None or hashlib.sha256(canonical(data)).hexdigest() != digest:
+            raise ValueError("missing or damaged partition payload")
+        return data
+
+    def stage(self, home, data):
+        raw = canonical(data)
+        if len(raw) > 768 * 1024:
+            raise ValueError("partition commit exceeds 768 KiB")
+        digest = hashlib.sha256(raw).hexdigest()
+        key = self.key("data/" + digest)
+        self.client(home).request("txn", {"compare": [check(key)], "success": [entry(key, data)]})
+        self.fetch(home, digest)
+        return digest
+
+    def rebalance(self):
+        for i, old in enumerate(self.state()):
+            home = self.home(i)
+            if old["home"] == home:
+                continue
+            after = 0
+            while old["tip"] and after < old["tip"][0]:
+                edge = self.router.read(self.key(f"edge/{i}/{after}"))
+                data = self.fetch(old["home"], edge["digest"])
+                if self.stage(home, data) != edge["digest"] or edge["end"] <= after:
+                    raise ValueError("invalid edge")
+                after = edge["end"]
+            key = self.key(f"part/{i}")
+            if not self.cas([check(key, old)], [entry(key, {**old, "home": home, "epoch": old["epoch"] + 1})]):
+                raise ValueError("concurrent write or migration, retry rebalance")
+        return self.state()
+
+    def call(self, msg):
+        op = msg["op"]
+        if op == "create":
+            n = msg["count"]
+            if type(n) is not int or not 1 <= n <= 32:
+                raise ValueError("expected 1 to 32 partitions")
+            writes = [entry(self.layout, n)] + [
+                entry(self.key(f"part/{i}"), {"home": self.home(i), "epoch": 0, "tip": None}) for i in range(n)
+            ]
+            if not self.cas([check(self.layout)], writes) and self.router.read(self.layout) != n:
+                raise ValueError("partition count is immutable")
+            return self.state()
+        if op == "state":
+            return self.rebalance() if self.automatic else self.state()
+        if op == "rebalance":
+            return self.rebalance()
+        if op == "next":
+            edge = self.router.read(self.key(f"edge/{msg['part']}/{msg['after']}"))
+            return self.fetch(msg["home"], edge["digest"])
+        receipt = self.key(f"receipt/{msg['id']}")
+        prior = self.router.read(receipt)
+        if prior:
+            if prior["hash"] != msg["hash"]:
+                raise ValueError("conflicting transaction id")
+            return prior["tips"]
+        if op == "receipt":
+            return None
+        if op != "publish":
+            raise ValueError("unknown partition operation")
+        checks = [check(receipt)]
+        writes = []
+        tips = {}
+        for part in msg["parts"]:
+            i, base, tip = part["part"], part["base"], part["tip"]
+            key = self.key(f"part/{i}")
+            after = base["tip"][0] if base["tip"] else 0
+            edge = self.key(f"edge/{i}/{after}")
+            digest = self.stage(base["home"], part["commit"])
+            checks.extend([check(key, base), check(edge)])
+            writes.extend([entry(key, {**base, "tip": tip}), entry(edge, {"end": tip[0], "digest": digest})])
+            tips[str(i)] = tip
+        writes.append(entry(receipt, {"hash": msg["hash"], "tips": tips}))
+        if not self.cas(checks, writes):
+            raise ValueError("concurrent write or migration, retry transaction")
+        return tips
+
+
 def connect(path, name, allocate):
+    if name.startswith("+"):
+        return Partitions(path, name[1:])
     settings = json.loads(path.read_text())
     shards = settings["shards"]
     if not name.startswith("@"):
