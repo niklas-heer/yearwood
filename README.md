@@ -8,15 +8,11 @@ Imagine a ticket shop that accidentally lets one buyer take every seat. When you
 
 The [relational workload](docs/relational.md) links shows, buyers and bookings. The three-seat demo below still uses its original format. Both formats are experimental. Use disposable data only.
 
-## Try the development build
+## Install 0.2.0
 
-Run `mise run showcase` from a trusted checkout with the [build tools](#development) and Python 3.11 or later. Open the printed HTML path to review 100,001 orders and download the affected customers as CSV. The [roadmap](docs/roadmap.md) shows how to test all eight stages.
+Download a Linux x86-64 archive and `SHA256SUMS` from [Yearwood 0.2.0](https://github.com/niklas-heer/yearwood/releases/tag/v0.2.0). Choose the GNU build for glibc or the static musl build. Run `sha256sum --check --ignore-missing SHA256SUMS` in the download directory. Check that the archive reports `OK`. Extract it and run `./yearwood --version` from the extracted directory.
 
-The development build reports `0.2.0-dev`. Build from source for agent replay, customer reports, live backups and cluster endpoints. Upgrade all readers before writing maps, schema changes or transaction checks. The published 0.1.0 binary cannot read those records or open the new ordered index format. Keep the old file and [test an export and restore](docs/tables.md#change-a-schema-and-join-older-rows) before upgrading.
-
-## Install 0.1.0
-
-Get the Linux x86-64 archive and `SHA256SUMS` from [GitHub Releases](https://github.com/niklas-heer/yearwood/releases). Run `sha256sum --check --ignore-missing SHA256SUMS` in the download directory. Check that the archive reports `OK`. Extract it and run `./yearwood --version` from the extracted directory.
+Upgrading from 0.1.0? Keep the original file and [test an export and restore](docs/migration.md) before upgrading. Upgrade every reader and writer before using new commands. Version 0.1.0 cannot read the new ordered index format, schema changes, maps or transaction checks.
 
 To build from source, install Rust with rustup, a C compiler and CMake. The checkout pins the Rust toolchain. Run `cargo build --locked --release`. A source build places the binary in `target/release/yearwood`. The S3 transport, cluster integrations and example agent use Python.
 
@@ -30,6 +26,8 @@ Open `refunds.html` in a browser. Pick a discount to see exactly which orders wo
 
 You can also [replay 100 million orders](docs/pricing.md) and export customer refunds. The guide includes an agent client and measurements under a 256 MB limit.
 
+For a larger example, run `mise run showcase` from a trusted checkout with the [build tools](#development) and Python 3.11 or later. Open the printed HTML path to review 100,001 orders and download the affected customers as CSV. The [roadmap](docs/roadmap.md) covers all eight stages.
+
 ## Try the relational store
 
 - [Recalculate a charge with Morrow and compare branches](docs/functions.md).
@@ -39,6 +37,7 @@ You can also [replay 100 million orders](docs/pricing.md) and export customer re
 - [Retry an atomic batch and wait for a second copy](docs/coordination.md).
 - [Coordinate authenticated writes](docs/cluster.md) with etcd and [spread an existing history across groups](docs/cluster.md#spread-a-seeded-history-across-groups). [Try two service endpoints](docs/cluster.md#serve-a-shard-to-application-clients) for automatic client failover.
 - [Update rows on separate storage groups atomically](docs/partitions.md), pin a snapshot and replay a new Morrow function across the groups.
+- [Resize the logical partition count](docs/partitions.md#change-the-logical-partition-count) or [start a replica from a checkpoint](docs/cluster.md#start-a-replica-from-a-checkpoint).
 - [Recover a whole cluster history](docs/cluster.md#recover-a-coordinated-history) with its branch receipts, pins and referenced objects.
 - [Export and restore a history](docs/relational.md#archive-and-verify-a-history) or [back up a live writer to S3](docs/s3.md).
 - [Reproduce the 100-million-request run](docs/scaling.md#relational-workload) under a 256 MB memory limit.

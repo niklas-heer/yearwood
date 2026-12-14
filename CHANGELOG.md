@@ -1,6 +1,8 @@
-# Unreleased
+# Yearwood 0.2.0
 
-The development build reports 0.2.0-dev. [Run the demonstration and recovery checks](docs/roadmap.md) from source.
+Yearwood can now replay a pricing change across storage groups. The embedded reporting tools also calculate refunds per customer. Try `./yearwood pricing shop.db refunds.html` with two unused paths. For a larger example, [run the 100,001-order exercise](docs/roadmap.md).
+
+## What changed
 
 - Run independent Morrow calculations in column batches. Compare decisions, resume an agent experiment and export per-customer refunds.
 - Export a running writer at a fixed commit. Verify backups on local S3, AWS or Hetzner. Automate restore drills and recover from a trusted catalog.
@@ -9,10 +11,19 @@ The development build reports 0.2.0-dev. [Run the demonstration and recovery che
 - Read committed snapshots while the writer flushes independent branches together. Shut down cleanly on Unix or enable quick repair for crash recovery.
 - Transfer large transactions to followers in pages. Use `-` to read a CLI request from standard input. Stream all changes in one replay checkpoint with `impact-stream`.
 - Pin snapshots, fork, replay and publish table changes atomically across storage groups in a new partitioned database. Migrate partitions when placement changes.
+- Read pending changes on another partition from a Morrow call or condition. Replay those calls in order.
+- Grow or shrink a partitioned database from 1 to 32 histories. Preserve branch IDs, named pins and retry receipts across a resize.
+- Spread existing rows across storage groups while writes continue. Start a replica from a verified checkpoint and fetch later commits.
 - Restore a coordinated backup into a fresh scope with the original retry receipts, branch mappings and referenced objects.
 - Coordinate forks and replay across clients. Place independent tenant histories, store large commits in S3 and retry through authenticated Yearwood endpoints.
 
-The new build reads existing redb histories. Fresh files use one ordered index for equality and range queries. Older builds reject the new file tag. Use export and restore to move compatible commands between builds. Upgrade all readers before using maps, schema changes or transaction checks. Version 0.1.0 cannot decode these records. Keep an export of the original history before upgrading.
+## Before upgrading
+
+Yearwood 0.2.0 reads existing redb histories. Fresh files use one ordered index for equality and range queries. Older builds reject the new file tag. Use export and restore to move compatible commands between builds. Upgrade all readers and writers before using maps, schema changes, transaction checks or distributed operations. Version 0.1.0 cannot decode these records. Keep an export of the original history before upgrading.
+
+## Limits
+
+Yearwood is experimental. Use disposable data. A logical resize rebuilds the history and can require a retry if writes continue. Local versions and scan tokens can change. Replica checkpoints still transfer a full indexed file. A two-machine drill tested follower recovery after a lost reply. The etcd tests ran on one physical host.
 
 # Yearwood 0.1.0
 
