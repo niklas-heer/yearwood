@@ -23,7 +23,22 @@ impl Drop for Transport {
 }
 impl Transport {
     fn connect(config: &str, shard: &str) -> Result<Self> {
-        let mut child = Command::new("python3")
+        let settings: Value = serde_json::from_slice(&std::fs::read(config)?)?;
+        let objects = settings["shards"]
+            .as_object()
+            .context("missing shards")?
+            .iter()
+            .any(|(name, group)| {
+                (shard.starts_with('@') || name == shard) && group.get("objects").is_some()
+            });
+        let mut runtime = if objects {
+            let mut uv = Command::new("uv");
+            uv.args(["run", "--no-project", "--with", "boto3==1.44.23", "python"]);
+            uv
+        } else {
+            Command::new("python3")
+        };
+        let mut child = runtime
             .args([
                 "-I",
                 "-u",
@@ -153,6 +168,9 @@ fn execute(db: &mut Database, transport: &mut Transport, mut request: Value) -> 
         .get("op")
         .and_then(Value::as_str)
         .context("expected operation")?;
+    if op == "placement" {
+        return transport.call(json!({"op":"placement"}));
+    }
     if op == "seed" {
         return Ok(json!(transport.seed(db)?));
     }

@@ -168,7 +168,7 @@ class Group:
         }
 
 
-def test(work, exe, east, west):
+def test(work, exe, east, west, objects):
     config = work / "config.json"
     config.write_text(json.dumps({"shards": {"east": east.config(), "west": west.config()}}))
     a, b, c, d, seed = [work / name for name in ["a", "b", "c", "d", "source"]]
@@ -297,15 +297,113 @@ def test(work, exe, east, west):
     assert call(b, batch(4, after))[0] == after + 2
     assert call(a, head) == after + 2
     assert call(c, head, "west") == 2
-    for path in (a, b, c, d):
+    routing = {"directory": "east", "placement": ["east"], "shards": {"east": east.config(), "west": west.config()}}
+    config.write_text(json.dumps(routing))
+    one, two, three = [work / n for n in ("one", "two", "three")]
+    for path in (one, two, three):
+        subprocess.run([exe, "replica", path], check=True)
+    placement = {"op": "placement"}
+    assert "allocate this tenant" in call(one, head, "@one", fail=True)
+    assert call(one, placement, "@one")["shard"] == "east"
+    assert call(one, batch(1, 0), "@one")[0] == 2
+    routing["placement"] = ["west"]
+    config.write_text(json.dumps(routing))
+    assert call(one, placement, "@one")["shard"] == "east"
+    assert call(one, head, "@one") == 2
+    assert call(two, placement, "@two")["shard"] == "west"
+    assert call(two, head, "@two") == 0
+    assert call(two, batch(2, 0), "@two")[0] == 2
+    assert call(three, placement, "@three")["shard"] == "west"
+    assert call(three, head, "@three") == 0
+    routing["shards"]["west"]["cluster_id"] = "1"
+    config.write_text(json.dumps(routing))
+    assert "placement conflicts" in call(two, head, "@two", fail=True)
+    print("stable tenant placement, isolation and cluster replacement refusal passed", flush=True)
+    if objects:
+        check_objects(work, exe, east, call)
+    for path in (a, b, c, d, one, two, three):
         subprocess.run([exe, "verify", path], check=True)
     print("recovery, independent histories and full verification passed")
+
+
+def check_objects(work, exe, group, call):
+    import logging
+
+    import boto3
+    from moto.server import ThreadedMotoServer
+
+    logging.getLogger("werkzeug").setLevel(logging.ERROR)
+    server = ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
+    server.start()
+    try:
+        host, port = server.get_host_and_port()
+        url = f"http://{host}:{port}"
+        bucket = "cluster-objects"
+        client = boto3.client(
+            "s3", endpoint_url=url, region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test"
+        )
+        client.create_bucket(Bucket=bucket)
+        config = work / "objects.json"
+        inline = work / "inline.json"
+        inline.write_text(json.dumps({"shards": {"big": group.config()}}))
+        config.write_text(
+            json.dumps({"shards": {"big": {**group.config(), "objects": {"bucket": bucket, "endpoint_url": url}}}})
+        )
+        seed, reader, other = [work / name for name in ("seed-large", "restore-large", "second-large")]
+        subprocess.run([exe, "init", seed], check=True)
+        for file in (reader, other):
+            subprocess.run([exe, "replica", file], check=True)
+        commands = [
+            {
+                "op": "function",
+                "name": "price",
+                "source": "pub pure fn apply(total: Int) -> Int { 100000000000000000 + total }",
+            }
+        ]
+        commands.extend([{"op": "map", "function": "price", "columns": [[1] * 800]}] * 64)
+        body = json.dumps({"op": "write", "branch": 0, "commands": commands}, separators=(",", ":"))
+        subprocess.run([exe, "run", seed, body], check=True, stdout=subprocess.DEVNULL)
+        assert "768 KiB" in call(seed, {"op": "seed"}, "big", inline, fail=True)
+        assert call(seed, {"op": "seed"}, "big", config)[0] == 65
+        [blob] = client.list_objects_v2(Bucket=bucket)["Contents"]
+        assert blob["Size"] > 768 * 1024
+        key = blob["Key"]
+        original = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        client.put_object(Bucket=bucket, Key=key, Body=original[:-1] + b"!")
+        head = {"op": "head", "branch": 0}
+        assert "damaged commit object" in call(reader, head, "big", config, fail=True)
+        client.delete_object(Bucket=bucket, Key=key)
+        call(reader, head, "big", config, fail=True)
+        assert subprocess.check_output([exe, "run", reader, json.dumps(head)]).strip() == b"0"
+        client.put_object(Bucket=bucket, Key=key, Body=original)
+        assert call(reader, head, "big", config) == 65
+        start = {
+            "op": "start_replay",
+            "from": 0,
+            "tip": 65,
+            "id": 2,
+            "replacement": {
+                "op": "function",
+                "name": "price",
+                "source": "pub pure fn apply(total: Int) -> Int { 100000000000000001 + total }",
+            },
+        }
+        p = call(reader, start, "big", config)
+        end = call(reader, {"op": "resume_replay", "branch": p["branch"]}, "big", config)
+        result = call(other, {"op": "impact", "checkpoint": end["version"], "limit": 1}, "big", config)
+        assert result["totals"]["price"]["changed"] == 51200 and result["totals"]["price"]["increases"] == "51200"
+        for file in (reader, other):
+            subprocess.run([exe, "verify", file], check=True)
+        print("large commits, damaged and missing objects, repair and remote replay passed")
+    finally:
+        server.stop()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("yearwood", type=Path)
     parser.add_argument("etcd", type=Path)
+    parser.add_argument("--objects", action="store_true", help="also run the Moto object-store test")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
         groups = []
@@ -316,7 +414,7 @@ def main():
                 group.start(i)
             group.ready()
             groups.append(group)
-        test(Path(work), args.yearwood.resolve(), *groups)
+        test(Path(work), args.yearwood.resolve(), *groups, args.objects)
 
 
 if __name__ == "__main__":

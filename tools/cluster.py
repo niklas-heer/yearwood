@@ -1,6 +1,7 @@
 """Private JSON pipe between Yearwood and the etcd v3 HTTPS gateway."""
 
 import base64
+import hashlib
 import http.client
 import json
 import re
@@ -18,12 +19,86 @@ def canonical(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
 
 
+MAX_BODY = 8 * 1024 * 1024
+
+
+class Objects:
+    """Immutable commit bodies. Only their checked addresses enter consensus."""
+
+    def __init__(self, config):
+        import boto3
+        from botocore.config import Config
+
+        self.bucket = config["bucket"]
+        if set(config) == {"bucket", "endpoint_url"}:
+            url = config["endpoint_url"]
+            address = urlsplit(url)
+            if (
+                address.scheme not in ("http", "https")
+                or address.hostname not in ("127.0.0.1", "::1", "localhost")
+                or address.username is not None
+                or address.path not in ("", "/")
+                or address.query
+                or address.fragment
+            ):
+                raise ValueError("expected loopback object store")
+            self.client = boto3.client(
+                "s3",
+                endpoint_url=url,
+                region_name="us-east-1",
+                aws_access_key_id="local-test",
+                aws_secret_access_key="local-test",
+                config=Config(proxies={}, s3={"addressing_style": "path"}, retries={"mode": "standard"}),
+            )
+        elif set(config) == {"bucket", "aws_region"} and re.fullmatch(
+            r"[a-z][a-z0-9-]{1,61}[0-9]", config["aws_region"]
+        ):
+            self.client = boto3.client(
+                "s3",
+                region_name=config["aws_region"],
+                config=Config(ignore_configured_endpoint_urls=True, retries={"mode": "standard"}),
+            )
+        else:
+            raise ValueError("configure a bucket and one object store endpoint")
+
+    def get(self, ref):
+        digest = ref["sha256"]
+        size = ref["size"]
+        if not re.fullmatch("[0-9a-f]{64}", digest) or type(size) is not int or not 0 < size <= MAX_BODY:
+            raise ValueError("invalid commit reference")
+        with self.client.get_object(Bucket=self.bucket, Key="commits/sha256/" + digest)["Body"] as body:
+            data = body.read(size + 1)
+        if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("damaged commit object")
+        return data
+
+    def put(self, data):
+        from botocore.exceptions import ClientError
+
+        if not 0 < len(data) <= MAX_BODY:
+            raise ValueError("commit exceeds the 8 MiB object limit")
+        digest = hashlib.sha256(data).hexdigest()
+        try:
+            self.client.put_object(Bucket=self.bucket, Key="commits/sha256/" + digest, Body=data, IfNoneMatch="*")
+        except ClientError as error:
+            if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+                raise
+        ref = {"sha256": digest, "size": len(data)}
+        self.get(ref)
+        return canonical({"object": ref})
+
+
+def valid_name(name):
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
+        raise ValueError("invalid shard or tenant name")
+    return name
+
+
 class Shard:
-    def __init__(self, path, name):
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
-            raise ValueError("invalid shard")
-        config = json.loads(path.read_text())["shards"][name]
-        self.prefix = f"/yearwood/{name}/"
+    def __init__(self, path, name, config, tenant=None, directory=False):
+        self.name = valid_name(name)
+        self.prefix = f"/yearwood/{name}/" if tenant is None else f"/yearwood-tenants/{valid_name(tenant)}/"
+        self.objects = Objects(config["objects"]) if "objects" in config and not directory else None
         self.cluster = str(config["cluster_id"])
         self.tls = ssl.create_default_context(cafile=str(path.parent / config["ca"]))
         self.tls.load_cert_chain(path.parent / config["cert"], path.parent / config["key"])
@@ -75,7 +150,9 @@ class Shard:
     def publish(self, message):
         base = message["base"]
         data = canonical(message["commit"])
-        if len(data) > 768 * 1024:
+        if self.objects:
+            data = self.objects.put(data)
+        elif len(data) > 768 * 1024:
             raise ValueError("commit exceeds the 768 KiB cluster limit")
         key = self.key(str(base[0] if base else 0))
         check = (
@@ -98,6 +175,8 @@ class Shard:
         return self.request("txn", transaction).get("succeeded", False)
 
     def call(self, message):
+        if message["op"] == "placement":
+            return {"shard": self.name, "cluster_id": self.cluster}
         if message["op"] == "branch_reply":
             return self.read(self.key("branches/" + str(message["id"])))
         if message["op"] == "head":
@@ -106,16 +185,57 @@ class Shard:
             record = self.read(self.key(str(message["after"])))
             if record is None:
                 raise ValueError("missing shard commit")
+            if "object" in record:
+                if not self.objects:
+                    raise ValueError("this history requires the configured object store")
+                return json.loads(self.objects.get(record["object"]))
             return record
         if message["op"] == "publish":
             return self.publish(message)
         raise ValueError("unknown cluster operation")
 
 
+def connect(path, name, allocate):
+    settings = json.loads(path.read_text())
+    shards = settings["shards"]
+    if not name.startswith("@"):
+        return Shard(path, name, shards[name])
+    tenant = valid_name(name[1:])
+    directory = settings["directory"]
+    router = Shard(path, directory, shards[directory], directory=True)
+    key = router.key("tenants/" + tenant)
+    placement = router.read(key)
+    if placement is None:
+        if not allocate:
+            raise ValueError("allocate this tenant with the placement operation first")
+        # Rendezvous hashing chooses an initial home. Record the winner so
+        # that adding capacity never silently moves an existing database.
+        pool = settings["placement"]
+        if not isinstance(pool, list) or not pool:
+            raise ValueError("expected a nonempty placement list")
+        selected = max(pool, key=lambda group: hashlib.sha256(f"{tenant}/{valid_name(group)}".encode()).digest())
+        choice = {"shard": selected, "cluster_id": str(shards[selected]["cluster_id"])}
+        router.request(
+            "txn",
+            {
+                "compare": [{"key": key, "result": "EQUAL", "target": "VERSION", "version": "0"}],
+                "success": [{"request_put": {"key": key, "value": encode(canonical(choice))}}],
+            },
+        )
+        placement = router.read(key)
+    target = placement["shard"]
+    if target not in shards or str(shards[target]["cluster_id"]) != placement["cluster_id"]:
+        raise ValueError("tenant placement conflicts with configuration")
+    return Shard(path, target, shards[target], tenant)
+
+
 def main():
-    shard = Shard(Path(sys.argv[1]), sys.argv[2])
+    shard = None
     for line in sys.stdin:
-        print(json.dumps(shard.call(json.loads(line))), flush=True)
+        message = json.loads(line)
+        if shard is None:
+            shard = connect(Path(sys.argv[1]), sys.argv[2], message["op"] == "placement")
+        print(json.dumps(shard.call(message), separators=(",", ":")), flush=True)
 
 
 if __name__ == "__main__":

@@ -55,9 +55,9 @@ Successful writes return a [retry receipt](coordination.md). If a response goes 
 
 The client reads the shard tip, catches up its replica and checks the requested branch head before planning. It sends an [etcd transaction](https://etcd.io/docs/v3.6/learning/api/#transaction) that compares the previous tip and checks that no successor exists. The transaction writes the complete commit and new tip together. A lost comparison causes a refresh. The local file stays unchanged until the client learns of a committed decision. Independent clients can recover the same prefix without rerunning Morrow.
 
-- Add shards by assigning independent databases to separate groups in the configuration. The caller chooses the shard. Branch IDs, receipts and transactions stay inside it. There are no cross-shard transactions or automatic moves.
-- The transport needs Python 3 and limits a commit to 768 KiB of compact JSON before base64 encoding. Large embedded commits may exceed this limit. Test seeding before switching clients.
-- The entire history occupies space in etcd as well as local replicas. Monitor the backend quota. The 100-million-request embedded measurement does not establish cluster capacity.
+- Add shards by assigning independent databases to separate groups in the configuration. Choose a shard directly or use [tenant placement](#place-independent-histories-automatically). Branch IDs, receipts and transactions stay inside it. There are no cross-shard transactions or automatic moves.
+- The default transport needs Python 3 and limits an inline commit to 768 KiB of compact JSON before base64 encoding. Large embedded commits may exceed this limit. Test seeding before switching clients.
+- By default the entire history occupies space in etcd as well as local replicas. [Object storage](#keep-large-commits-in-object-storage) limits etcd growth to references and receipts. Monitor the backend quota. The 100-million-request embedded measurement does not establish cluster capacity.
 - The client checks certificates and cluster identity. It assumes administrators preserve the shard keys and never roll the cluster back under active clients. Protect and back up the authoritative group. A local archive recovers a known prefix only.
 
 ## Branch and replay through the coordinator
@@ -73,3 +73,40 @@ yearwood cluster config.json east east.db '{"op":"start_replay","id":9,"from":2,
 Use the returned branch in a request such as `{"op":"resume_replay","branch":207,"limit":40}`. Each successful call advances one page or returns the completed checkpoint. Continue until `through` equals `tip`. Pass the final checkpoint version to `impact`. The original branch stays writable throughout.
 
 The client plans the changes against a synchronized replica. A single conditional etcd transaction publishes the commit, new cursor and branch creation receipt together. Retrying creation after losing a reply returns the same branch even on another client. Reusing an ID with different input fails. Keep the etcd keys when recovering the cluster. A database export contains the branches and checkpoints but omits the coordinator's branch creation receipts.
+
+## Place independent histories automatically
+
+Give each customer database a tenant name. Add `"directory":"east"` and `"placement":["east","west"]` alongside the top-level `shards` field. Configure both groups. Use the same directory on every client.
+
+```sh
+yearwood replica shop7.db
+yearwood cluster config.json @shop7 shop7.db '{"op":"placement"}'
+yearwood cluster config.json @shop7 shop7.db '{"op":"head","branch":0}'
+```
+
+The first command using `placement` selects a group by hashing the tenant name with each candidate and choosing the largest hash. A conditional directory write records the winner and cluster ID. Concurrent allocators read back the same choice. A read before allocation fails. Each tenant has its own branch and receipt namespace. Use a separate local file for each one.
+
+Add groups to the placement list to accept new databases. Existing assignments stay fixed even when you remove a group from that list. Keep the assigned group in `shards`. A missing group or changed ID stops the client. This distributes independent databases. A single busy database still has one commit order.
+
+The directory must have quorum when a client resolves a tenant. Back up the directory with its assignments. Replacing it with an empty directory could split a tenant across groups. These names separate histories. All authorized etcd clients still need to trust one another.
+
+## Keep large commits in object storage
+
+Add an `objects` field inside the chosen shard configuration. For a test with an existing [Moto bucket](s3.md), use the following value.
+
+```json
+{"bucket":"cluster-objects","endpoint_url":"http://127.0.0.1:5000"}
+```
+
+For regional S3 use `aws_region` in place of `endpoint_url`. Both modes need uv and boto3. Each new commit becomes an immutable object under `commits/sha256/`. The client checks the stored bytes before publishing the digest and size in etcd. Readers check both before applying a commit. Existing inline entries remain readable. The object limit is 8 MiB of compact JSON per commit. Seeding from a local writer also has a 4 MiB limit on stored record bytes per commit.
+
+Keep the bucket available to every client and protect it separately from the directory and etcd keys. A lost comparison can leave an unused object. Yearwood never deletes one. A missing object stops a replica at the last verified commit. Repair it from a trusted copy with the same digest. The bucket now holds live history. Take independent backups.
+
+The combined test uses disposable storage. Set `TMPDIR` to an existing disk directory with space for six etcd members.
+
+```sh
+uv run --no-project --with boto3==1.44.23 --with 'moto[server]==5.2.7' \
+  python -B tools/test_cluster.py target/release/yearwood "$(command -v etcd)" --objects
+```
+
+The test seeds a commit larger than the inline limit, corrupts it, removes it and restores it. It checks that a new replica stays empty until repair. A second client then compares 51,200 recalculated charges.
