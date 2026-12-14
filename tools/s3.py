@@ -165,7 +165,10 @@ def backup(args):
     s3 = client(args.endpoint_url, args.aws_region, args.hetzner_location)
     with tempfile.TemporaryDirectory(prefix="yearwood-s3-") as work:
         archive = os.path.join(work, "archive")
-        run_yearwood(args.exe, "snapshot" if args.live else "export", args.db, archive)
+        if args.cluster_config:
+            run_yearwood(args.exe, "cluster-backup", args.cluster_config, args.db, archive)
+        else:
+            run_yearwood(args.exe, "snapshot" if args.live else "export", args.db, archive)
         parts = []
         size = os.stat(archive).st_size
         with open(archive, "rb") as file:
@@ -178,7 +181,11 @@ def backup(args):
 
     manifest = (
         json.dumps(
-            {"format": FORMAT, "version": 1, "archive": {"parts": parts, "size": size}},
+            {
+                "format": FORMAT + ("-cluster" if args.cluster_config else ""),
+                "version": 1,
+                "archive": {"parts": parts, "size": size},
+            },
             sort_keys=True,
             separators=(",", ":"),
         ).encode()
@@ -195,7 +202,7 @@ def backup(args):
     return manifest_digest
 
 
-def parse_manifest(data):
+def parse_manifest(data, cluster=False):
     try:
         manifest = json.loads(data)
         archive = manifest["archive"]
@@ -203,7 +210,7 @@ def parse_manifest(data):
     except (ValueError, TypeError, KeyError) as error:
         raise Failure(f"manifest is malformed: {error}") from None
     valid = (
-        manifest.get("format") == FORMAT
+        manifest.get("format") == FORMAT + ("-cluster" if cluster else "")
         and manifest.get("version") == 1
         and type(size) is int
         and size > 0
@@ -217,14 +224,14 @@ def parse_manifest(data):
 
 
 def restore(args):
-    if os.path.lexists(args.new_db):
+    if not args.cluster_config and os.path.lexists(args.new_db):
         raise Failure(f"{args.new_db} already exists")
     s3 = client(args.endpoint_url, args.aws_region, args.hetzner_location)
     chunks = []
     digest, _ = read_object(s3, args.bucket, manifest_key(args.name), chunks.append, MAX_MANIFEST)
     if digest != args.manifest_sha256:
         raise Failure(f"manifest for {args.name!r} has SHA-256 {digest}, expected {args.manifest_sha256}")
-    parts, size = parse_manifest(b"".join(chunks))
+    parts, size = parse_manifest(b"".join(chunks), bool(args.cluster_config))
 
     with tempfile.TemporaryDirectory(prefix="yearwood-s3-") as work:
         archive = os.path.join(work, "archive")
@@ -233,7 +240,12 @@ def restore(args):
                 length = min(PART, size)
                 check_object(s3, args.bucket, blob_key(digest), digest, length, file.write)
                 size -= length
-        run_yearwood(args.exe, "restore", archive, args.new_db)
+        if args.cluster_config:
+            with open(archive, "rb") as file:
+                sha = hashlib.file_digest(file, "sha256").hexdigest()
+            run_yearwood(args.exe, "cluster-restore", args.cluster_config, args.new_db, archive, sha)
+        else:
+            run_yearwood(args.exe, "restore", archive, args.new_db)
 
 
 def protect(args):
@@ -290,6 +302,7 @@ def recover(args):
 
 def parser():
     top = argparse.ArgumentParser(prog="yearwood s3", description="Back up Yearwood archives to S3.")
+    top.set_defaults(cluster_config=None)
     commands = top.add_subparsers(dest="command", required=True)
 
     def command(name, help_text, run):
@@ -302,12 +315,15 @@ def parser():
         return sub
 
     sub = command("backup", "Export DB and store it as a new named backup. Prints the manifest SHA-256.", backup)
-    sub.add_argument("--live", action="store_true", help="read from a running writer at ADDRESS")
+    mode = sub.add_mutually_exclusive_group()
+    mode.add_argument("--cluster-config", help="read a coordinated shard, @tenant or +partitioned database")
+    mode.add_argument("--live", action="store_true", help="read from a running writer at ADDRESS")
     sub.add_argument("db", metavar="DB_OR_ADDRESS")
     sub.add_argument("bucket", metavar="BUCKET")
     sub.add_argument("name", metavar="NAME", type=backup_name)
 
     sub = command("restore", "Verify a named backup and restore it into a new database.", restore)
+    sub.add_argument("--cluster-config", help="publish in a fresh coordinator namespace")
     sub.add_argument("--manifest-sha256", required=True, type=sha256_hex, help="digest printed by backup")
     sub.add_argument("bucket", metavar="BUCKET")
     sub.add_argument("name", metavar="NAME", type=backup_name)

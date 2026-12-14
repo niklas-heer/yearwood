@@ -72,7 +72,7 @@ yearwood cluster config.json east east.db '{"op":"start_replay","id":9,"from":2,
 
 Use the returned branch in a request such as `{"op":"resume_replay","branch":207,"limit":40}`. Each successful call advances one page or returns the completed checkpoint. Continue until `through` equals `tip`. Pass the final checkpoint version to `impact`. The original branch stays writable throughout.
 
-The client plans the changes against a synchronized replica. A single conditional etcd transaction publishes the commit, new cursor and branch creation receipt together. Retrying creation after losing a reply returns the same branch even on another client. Reusing an ID with different input fails. Keep the etcd keys when recovering the cluster. A database export contains the branches and checkpoints but omits the coordinator's branch creation receipts.
+The client plans the changes against a synchronized replica. A single conditional etcd transaction publishes the commit, new cursor and branch creation receipt together. Retrying creation after losing a reply returns the same branch even on another client. Reusing an ID with different input fails. Use a [coordinated backup](#recover-a-coordinated-history) when recovering the cluster. A database export contains the branches and checkpoints but omits the coordinator's branch creation receipts.
 
 ## Place independent histories automatically
 
@@ -141,3 +141,28 @@ The client checks the scope on each authenticated connection before sending the 
 The service catches up before announcing its address. Each operation checks the shard again. An unavailable majority prevents current reads and writes. You can still run an offline read on a closed local replica. It may lag.
 
 The service accepts the [JSON line protocol](service.md#protocol) with cluster operations. Run `seed` and `placement` directly as the operator. Run [online backup](s3.md#back-up-a-running-writer) from a local client with its own certificate. For a remote service, bind an explicit interface and use the matching IP address in the certificate. Keep the listener on a trusted network. Automated tests use loopback.
+
+## Recover a coordinated history
+
+Use `cluster-backup` to capture a shard, an `@tenant` or a `+partitioned` database while clients keep writing. This operator command includes the coordinator's retry receipts and the contents of referenced commit objects. For partitioned tables it also saves pins, branch mappings and replay progress. It leaves out credentials, unused objects and unrelated tenants.
+
+```sh
+digest=$(yearwood cluster-backup config.json +demo demo.ywc)
+yearwood cluster-restore recovery.json +restored demo.ywc "$digest"
+yearwood partition recovery.json restored empty-cache '{"op":"state"}'
+```
+
+For a single history, use a configured shard name or `@tenant` on both sides. A restore can move a shard into a new tenant. For partitioned data both names must start with `+`. The new configuration chooses the physical storage groups. It can use different machines, certificates and buckets. Keep the digest separate from the archive and protect both. Archive contents include all branches in plaintext.
+
+The operator pins the source tips at one etcd revision. Immutable commit links supply the history. Receipts come from the same directory revision. If etcd compacts it before the last receipt page arrives, take a fresh backup. Yearwood rebuilds and verifies a temporary replica of each history before publishing the archive. Budget disk space for the archive and the largest replica.
+
+Restore checks a private copy against the trusted digest. It stages the recovered history under a fresh prefix, verifies the records and indexes, then claims the destination in one conditional operation. A failed transfer can leave unreachable staging keys or a tenant allocation. It cannot replace an existing history. Use a fresh cache and check the new scope before switching clients. Keep the original groups and their own infrastructure backups until you have tested recovery.
+
+To store this archive on S3, add `--cluster-config` to [backup and restore](s3.md). The following example uses the local emulator.
+
+```sh
+digest=$(yearwood s3 backup --cluster-config config.json --endpoint-url http://127.0.0.1:5000 east backups east-1)
+yearwood s3 restore --cluster-config recovery.json --endpoint-url http://127.0.0.1:5000 --manifest-sha256 "$digest" backups east-1 @restored
+```
+
+The S3 command returns the manifest digest. Keep it with the backup name. Use a bucket independent of live commit storage. Automated `protect` and `recover` drills still operate on application archives. Restoring a coordinated backup requires an explicit new destination.

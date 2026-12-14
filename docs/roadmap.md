@@ -37,6 +37,6 @@ On Linux, install the [build tools](../README.md#development), Python 3.11 or la
 
 ## Deployment limits
 
-The cluster and virtual machine checks use synthetic data on one physical host. The separate [hosted backup check](s3.md#use-hetzner-object-storage) used a private Hetzner bucket. Existing independent tenant histories keep separate transaction boundaries. Partitioned tables use one shared directory for atomic publication. Protect that directory, branch receipts and live object storage separately. An application archive alone cannot recreate them.
+The cluster and virtual machine checks use synthetic data on one physical host. The separate [hosted backup check](s3.md#use-hetzner-object-storage) used a private Hetzner bucket. Existing independent tenant histories keep separate transaction boundaries. Partitioned tables use one shared directory for atomic publication. Use a [coordinated backup](cluster.md#recover-a-coordinated-history) to recover a logical scope with its receipts and live objects. Back up the directory infrastructure separately.
 
 Without a certificate policy, every trusted service client can access all history. In-process compilation requires trusted code. The isolated agent can read its entire disposable copy. Use synthetic data while evaluating the development build.

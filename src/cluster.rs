@@ -29,7 +29,7 @@ impl Transport {
             .context("missing shards")?
             .iter()
             .any(|(name, group)| {
-                (shard.starts_with('@') || name == shard) && group.get("objects").is_some()
+                (shard.starts_with(['@', '+']) || name == shard) && group.get("objects").is_some()
             });
         let mut runtime = if objects {
             let mut uv = Command::new("uv");
@@ -291,4 +291,6 @@ pub fn serve(config: String, shard: String, path: &Path, address: &str) -> Resul
 }
 
 mod partition;
+mod recovery;
 pub use partition::partition;
+pub use recovery::{backup, restore};

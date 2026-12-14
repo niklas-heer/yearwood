@@ -319,6 +319,26 @@ def test(work, exe, east, west, objects):
     assert call(b, batch(4, after))[0] == after + 2
     assert call(a, head) == after + 2
     assert call(c, head, "west") == 2
+    recovered = work / "recovered"
+    subprocess.run([exe, "replica", recovered], check=True)
+    backup = work / "coordinated"
+    checksum = subprocess.check_output([exe, "cluster-backup", config, "east", backup], timeout=30, text=True).strip()
+    restore_config = work / "restore-config"
+    restore_config.write_text(
+        json.dumps(
+            {"directory": "east", "placement": ["west"], "shards": {"east": east.config(), "west": west.config()}}
+        )
+    )
+    subprocess.run([exe, "cluster-restore", restore_config, "@recovered", backup, checksum], check=True, timeout=30)
+
+    def restored(q):
+        return call(recovered, q, "@recovered", restore_config)
+
+    assert restored(fork) == branch and restored(start) == p and restored(head) == after + 2
+    assert restored(batch(winner, 1)) == cursor
+    assert restored(batch(1000, after + 2))[0] == after + 4
+    assert call(b, head) == after + 2
+    print("Coordinated restore into a fresh tenant and durable branch IDs passed", flush=True)
     routing = {"directory": "east", "placement": ["east"], "shards": {"east": east.config(), "west": west.config()}}
     config.write_text(json.dumps(routing))
     one, two, three = [work / n for n in ("one", "two", "three")]
@@ -483,6 +503,27 @@ def check_objects(work, exe, group, call):
         assert result["totals"]["price"]["changed"] == 51200 and result["totals"]["price"]["increases"] == "51200"
         for file in (reader, other):
             subprocess.run([exe, "verify", file], check=True)
+        client.create_bucket(Bucket="backups")
+        opts = ["--cluster-config", config, "--endpoint-url", url]
+        manifest = subprocess.check_output(
+            [exe, "s3", "backup", *opts, "big", "backups", "complete"], timeout=60, text=True
+        ).strip()
+        for obj in client.list_objects_v2(Bucket=bucket)["Contents"]:
+            client.delete_object(Bucket=bucket, Key=obj["Key"])
+        settings = json.loads(config.read_text())
+        settings["shards"]["again"] = settings["shards"]["big"]
+        config.write_text(json.dumps(settings))
+        subprocess.run(
+            [exe, "s3", "restore", *opts, "--manifest-sha256", manifest, "backups", "complete", "again"],
+            check=True,
+            timeout=60,
+        )
+        cold = work / "cold"
+        subprocess.run([exe, "replica", cold], check=True)
+        assert call(cold, start, "again", config) == p
+        assert call(cold, {"op": "impact", "checkpoint": end["version"], "limit": 1}, "again", config) == result
+        print("Recovered large objects and coordinator receipts from a separate bucket")
+
         print("large commits, damaged and missing objects, repair and remote replay passed")
     finally:
         server.stop()

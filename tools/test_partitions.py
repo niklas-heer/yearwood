@@ -36,6 +36,24 @@ def exercise(root, exe, east, west):
         return json.loads(result.stdout)
 
     replay_test(lambda data, **opts: run(data, name="trial", **opts))
+    archive = root / "parts.backup"
+    digest = subprocess.check_output([exe, "cluster-backup", config, "+trial", archive], text=True, timeout=30).strip()
+    restore = [exe, "cluster-restore", config, "+copy", archive]
+    assert subprocess.run([*restore, "0" * 64], capture_output=True, check=False).returncode
+    subprocess.run([*restore, digest], check=True, timeout=30)
+    assert subprocess.run([*restore, digest], capture_output=True, check=False).returncode
+
+    def recovered(data):
+        return run(data, name="copy", cache="after-restore")
+
+    assert recovered({"op": "scan", "table": "orders", "branch": 8})["rows"] == {
+        "a": {"amount": 90},
+        "d": {"amount": 90},
+    }
+    assert recovered({"op": "pin", "id": 2}) == run({"op": "pin", "id": 2}, name="trial")
+    assert recovered({"op": "fork", "id": 6, "from": 2})["branch"] == 6
+    assert recovered({"op": "fork", "id": 12, "from": 5})["branch"] == 12
+    print("Partitioned backup, pinned history, branch receipts and new writes passed")
     state = run({"op": "create", "count": 2})
     assert [s["home"]["group"] for s in state] == ["west", "east"]
     create = {"op": "create_table", "table": "accounts", "schema": {"columns": {"balance": "integer"}}}

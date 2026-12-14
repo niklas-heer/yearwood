@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import re
+import secrets
 import ssl
 import sys
 from pathlib import Path
@@ -242,16 +243,18 @@ class Partitions:
     def cas(self, checks, writes):
         return self.router.request("txn", {"compare": checks, "success": writes}).get("succeeded", False)
 
-    def state(self):
+    def state(self, with_revision=False):
         n = self.router.read(self.layout)
         if type(n) is not int or not 1 <= n <= 32:
             raise ValueError("create the partitioned database first")
         reads = [{"request_range": {"key": self.key(f"part/{i}")}} for i in range(n)]
         response = self.router.request("txn", {"success": reads})
-        return [
+        bases = [
             json.loads(base64.b64decode(r["response_range"]["kvs"][0]["value"], validate=True))
             for r in response["responses"]
         ]
+
+        return (bases, response["header"]["revision"]) if with_revision else bases
 
     def fetch(self, home, digest):
         data = self.client(home).read(self.key("data/" + digest))
@@ -384,12 +387,163 @@ def connect(path, name, allocate):
     return Shard(path, target, shards[target], tenant)
 
 
+def decode_value(item):
+    return json.loads(base64.b64decode(item["value"], validate=True))
+
+
+def bind_generation(scope):
+    # A restored namespace is immutable as a routing decision. New commits
+    # continue inside the published generation, including after a reconnect.
+    partitioned = isinstance(scope, Partitions)
+    owner = scope.router if partitioned else scope
+    root = scope.layout if partitioned else scope.tip
+    marker = owner.read(root)
+    if isinstance(marker, dict):
+        generation = marker["generation"]
+        if not re.fullmatch("[0-9a-f]{32}", generation):
+            raise ValueError("invalid generation")
+        scope.prefix += f"generation/{generation}/"
+        if partitioned:
+            scope.layout = scope.key("count")
+        else:
+            scope.tip = scope.key("tip")
+
+
+class Recovery:
+    """Transport for an operator-only archive of one logical namespace."""
+
+    def __init__(self, scope):
+        self.scope = scope
+        self.partitioned = isinstance(scope, Partitions)
+        self.owner = scope.router if self.partitioned else scope
+        self.root = scope.layout if self.partitioned else scope.tip
+        self.names = ("branch/", "receipt/") if self.partitioned else ("branches/",)
+
+    def metadata(self, revision):
+        for name in self.names:
+            prefix = (self.scope.prefix + name).encode()
+            start = prefix
+            while True:
+                result = self.owner.request(
+                    "range",
+                    {
+                        "key": encode(start),
+                        "range_end": encode(prefix + b"\xff"),
+                        "revision": revision,
+                        "sort_order": "ASCEND",
+                        "sort_target": "KEY",
+                        "limit": "16",
+                    },
+                )
+                page = []
+                for item in result.get("kvs", []):
+                    key = base64.b64decode(item["key"], validate=True)
+                    start = key + b"\0"
+                    page.append([name + key[len(prefix) :].decode(), decode_value(item)])
+                if page:
+                    yield page
+                if not result.get("more"):
+                    break
+
+    def capture(self):
+        # Capture placement and tips at one revision. Commit bodies and
+        # successor references are immutable. Receipt pages use this revision.
+        scope = self.scope
+        if self.partitioned:
+            self.bases, revision = scope.state(with_revision=True)
+            tips = [b["tip"] for b in self.bases]
+        else:
+            result = self.owner.request("range", {"key": self.root})
+            revision = result["header"]["revision"]
+            tips = [decode_value(result["kvs"][0]) if result.get("kvs") else None]
+        self.pages = self.metadata(revision)
+        return {"format": "yearwood-cluster-1", "partitioned": self.partitioned, "tips": tips}
+
+    def begin(self, header):
+        if header["partitioned"] != self.partitioned or self.owner.read(self.root) is not None:
+            raise ValueError("restore requires a new destination of the same kind")
+        scope = self.scope
+        self.generation = secrets.token_hex(16)
+        scope.prefix += f"generation/{self.generation}/"
+        if self.partitioned:
+            scope.layout = scope.key("count")
+            self.bases = [{"home": scope.home(i), "epoch": 0, "tip": None} for i in range(len(header["tips"]))]
+        else:
+            scope.tip = scope.key("tip")
+        self.header = header
+        return True
+
+    def stage(self, msg):
+        scope = self.scope
+        if not self.partitioned:
+            return scope.publish(msg)
+        i = msg["part"]
+        base = self.bases[i]
+        if base["tip"] != msg["base"]:
+            raise ValueError("unexpected recovery cursor")
+        digest = scope.stage(base["home"], msg["commit"])
+        after = msg["base"][0] if msg["base"] else 0
+        key = scope.key(f"edge/{i}/{after}")
+        tip = msg["tip"]
+        if not scope.cas([check(key)], [entry(key, {"digest": digest, "end": tip[0]})]):
+            raise ValueError("duplicate recovery edge")
+        base["tip"] = tip
+        return True
+
+    def publish(self):
+        scope = self.scope
+        if self.partitioned:
+            writes = [entry(scope.layout, len(self.bases))] + [
+                entry(scope.key(f"part/{i}"), b) for i, b in enumerate(self.bases)
+            ]
+            if not scope.cas([check(scope.layout)], writes):
+                raise ValueError("recovery layout exists")
+            tips = [b["tip"] for b in scope.state()]
+        else:
+            tips = [scope.read(scope.tip)]
+        if tips != self.header["tips"]:
+            raise ValueError("recovered tips differ")
+        marker = {"generation": self.generation}
+        self.owner.request("txn", {"compare": [check(self.root)], "success": [entry(self.root, marker)]})
+        return self.owner.read(self.root) == marker
+
+    def call(self, msg):
+        op = msg["op"]
+        if op == "capture":
+            return self.capture()
+        if op == "metadata":
+            return next(self.pages, [])
+        if op == "next":
+            if self.partitioned:
+                msg["home"] = self.bases[msg["part"]]["home"]
+            return self.scope.call(msg)
+        if op == "recover":
+            return self.begin(msg["header"])
+        if op == "stage":
+            return self.stage(msg)
+        if op == "restore_metadata":
+            writes = []
+            for suffix, value in msg["page"]:
+                if not any(suffix.startswith(p) and re.fullmatch("[0-9]+", suffix[len(p) :]) for p in self.names):
+                    raise ValueError("unexpected coordinator key")
+                writes.append(entry(self.scope.key(suffix), value))
+            return self.owner.request("txn", {"success": writes}).get("succeeded", False)
+        if op == "finish":
+            return self.publish()
+        raise ValueError("invalid recovery operation")
+
+
 def main():
     shard = None
     for line in sys.stdin:
         message = json.loads(line)
         if shard is None:
-            shard = connect(Path(sys.argv[1]), sys.argv[2], message["op"] == "placement")
+            op = message["op"]
+            shard = connect(Path(sys.argv[1]), sys.argv[2], op in ("placement", "recover"))
+            if op != "recover":
+                bind_generation(shard)
+            if op in ("capture", "recover"):
+                shard = Recovery(shard)
         print(json.dumps(shard.call(message), separators=(",", ":")), flush=True)
 
 
