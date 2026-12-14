@@ -45,6 +45,18 @@ pub(super) fn segments(s: &Snapshot, base: i64, tip: i64) -> Result<HashMap<i64,
     Ok(result)
 }
 
+pub(super) fn visible_record(
+    visible: &HashMap<i64, i64>,
+    version: i64,
+    data: &[u8],
+) -> Result<Option<Record>> {
+    let (branch, parent) = checked_header(version, data)?;
+    if visible.get(&branch).is_none_or(|&cutoff| version > cutoff) {
+        return Ok(None);
+    }
+    Ok(Some(unpack(version, branch, parent, &data[20..])?))
+}
+
 fn checkpoint(
     s: &Snapshot,
     mut records: Vec<Record>,
@@ -138,7 +150,7 @@ impl Database {
             ensure!(!s.replica, "read-only replica");
             let (progress, records) = Self::plan_start(s, from, tip, replacement)?;
             append(tx, s, &records)?;
-            Ok(progress)
+            Ok(Mutation::Staged(progress))
         })
     }
 
@@ -171,8 +183,11 @@ impl Database {
         self.transaction(|s, tx| {
             ensure!(!s.replica, "read-only replica");
             let (progress, records) = Self::plan_resume(s, branch, limit)?;
+            if records.is_empty() {
+                return Ok(Mutation::Unchanged(progress));
+            }
             append(tx, s, &records)?;
-            Ok(progress)
+            Ok(Mutation::Staged(progress))
         })
     }
 
@@ -203,7 +218,7 @@ impl Database {
         // Keep each source transaction together. The requested page
         // size is a target when the next transaction alone is larger.
         let target = tip.min(through.saturating_add(limit as i64));
-        let end = if target == tip {
+        let mut end = if target == tip {
             tip
         } else if let Some((v, _)) = s
             .commits
@@ -223,7 +238,21 @@ impl Database {
         let mut commands = Vec::new();
         let mut maps = 0;
         let mut boundary = (through, 0);
-        for entry in s.facts.range(through + 1..=end)? {
+        // Avoid publishing a checkpoint for each page of sibling traffic.
+        // Bound extra work and never split the first relevant transaction.
+        let scan_to = through.saturating_add(MAX_BATCH as i64);
+        for entry in s.facts.range(through + 1..=tip)? {
+            if through == end {
+                if !commands.is_empty() || through >= scan_to {
+                    break;
+                }
+                let (next, _) = s
+                    .commits
+                    .range(through + 1..)?
+                    .next()
+                    .context("missing commit")??;
+                end = tip.min(next.value());
+            }
             let (v, data) = entry?;
             ensure!(v.value() == through + 1, "missing source record");
             // Stop at the preceding commit if combining transactions
@@ -232,13 +261,9 @@ impl Database {
                 boundary = (through, commands.len());
             }
             through = v.value();
-            let r = decode(through, data.value())?;
-            if !visible
-                .get(&r.branch)
-                .is_some_and(|&cutoff| through <= cutoff)
-            {
+            let Some(r) = visible_record(&visible, through, data.value())? else {
                 continue;
-            }
+            };
             if let Some(cmd) = r
                 .command
                 .filter(|c| c.included_in_replay(&replace))

@@ -279,7 +279,8 @@ def test(work, exe, east, west, objects):
             {"op": "map", "function": "price", "columns": [[101, 202, 303]]},
         ],
     }
-    tip = call(b, source)[0]
+    cut = call(b, source)[0]
+    tip = call(b, {**source, "expected": cut, "id": 3, "commands": source["commands"][1:]})[0]
     start = {
         "op": "start_replay",
         "from": branch,
@@ -297,7 +298,12 @@ def test(work, exe, east, west, objects):
     east.ready()
     assert call(d, fork) == branch and call(b, start) == p
     resume = {"op": "resume_replay", "branch": p["branch"]}
+    first_page = {**resume, "id": 46, "limit": 1}
+    page = call(b, first_page)
+    assert page["through"] == cut
     result = call(b, resume)
+    assert call(d, first_page) == page
+    assert "branch ID conflict" in call(d, {**first_page, "limit": 2}, fail=True)
     assert result["through"] == tip and call(d, resume) == result
     impact = call(a, {"op": "impact", "checkpoint": result["version"]})
     assert impact["totals"]["price"]["decreases"] == "30"
@@ -336,6 +342,7 @@ def test(work, exe, east, west, objects):
         return call(recovered, q, "@recovered", restore_config)
 
     assert restored(fork) == branch and restored(start) == p and restored(head) == after + 2
+    assert restored(first_page) == page
     assert restored(batch(winner, 1)) == cursor
     assert restored(batch(1000, after + 2))[0] == after + 4
     assert call(b, head) == after + 2

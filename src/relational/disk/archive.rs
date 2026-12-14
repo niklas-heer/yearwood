@@ -56,7 +56,7 @@ fn batches(
             last += 1;
             ensure!(v.value() == last, "gap at {last}");
             let record = decode(last, data.value())?;
-            hash_record(&mut hash, &record, &encode(&record)?)?;
+            hash_record(&mut hash, &record, &data.value()[20..])?;
             records.push(record);
         }
         previous = hash.finalize().into();
@@ -231,7 +231,7 @@ impl Database {
     }
 
     fn receive(&mut self, records: &[Record], digest: DigestBytes) -> Result<()> {
-        self.transaction(|s, tx| Self::stage(s, tx, records, digest))
+        self.transaction(|s, tx| Self::stage(s, tx, records, digest).map(Mutation::Staged))
     }
 
     fn stage(

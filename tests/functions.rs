@@ -57,12 +57,16 @@ fn interrupted_replay_excludes_siblings_and_preserves_receipts() -> Result<()> {
         }],
     )?;
     db.write(child, &[function("price * quantity"), charge()])?;
+    let first_charge = db.head(child)?;
+    db.write(0, &vec![setup()[2].clone(); 2000])?;
+    db.write(child, &[charge()])?;
     let tip = db.head(child)?;
     assert!(db.start_replay(5, tip, function("0")).is_err());
     let progress = db.start_replay(4, tip, function("price * quantity - 20"))?;
     let branch = progress.branch;
     let first = db.resume_replay(branch, 2)?;
-    assert_eq!(first.through, 6);
+    assert_eq!(first.through, first_charge);
+    assert_eq!(db.impact(first.version, 0, 1)?.changes.len(), 1);
     drop(db);
     let mut db = Database::open(&path)?;
     let end = db.resume_replay(branch, 5)?;

@@ -307,6 +307,11 @@ pub struct WriteRequest {
     pub commands: Vec<Command>,
 }
 
+enum Mutation<T> {
+    Unchanged(T),
+    Staged(T),
+}
+
 enum Prepared {
     Retry(Cursor),
     New(Vec<Record>),
@@ -396,14 +401,22 @@ impl Database {
     }
     fn transaction<T>(
         &self,
-        apply: impl FnOnce(&Snapshot, &WriteTransaction) -> Result<T>,
+        apply: impl FnOnce(&Snapshot, &WriteTransaction) -> Result<Mutation<T>>,
     ) -> Result<T> {
         let tx = self.engine.begin_write()?;
         let snapshot = self.snapshot()?;
         let result = apply(&snapshot, &tx)?;
         drop(snapshot);
-        self.finish(tx)?;
-        Ok(result)
+        match result {
+            Mutation::Unchanged(value) => {
+                tx.abort()?;
+                Ok(value)
+            }
+            Mutation::Staged(value) => {
+                self.finish(tx)?;
+                Ok(value)
+            }
+        }
     }
     fn finish(&self, tx: WriteTransaction) -> Result<()> {
         if let Err(e) = tx.commit() {
@@ -463,8 +476,12 @@ impl Database {
                 None => from,
             };
             let (changes, replies) = plan(tx, last, base, branch, commands)?;
+            let result = (branch.unwrap_or_else(|| last + 1), replies);
+            if changes.is_empty() {
+                return Ok(Mutation::Unchanged(result));
+            }
             append(write, tx, &changes)?;
-            Ok((branch.unwrap_or(last + 1), replies))
+            Ok(Mutation::Staged(result))
         })
     }
 

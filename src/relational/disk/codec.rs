@@ -51,6 +51,12 @@ pub(super) fn checksum(v: i64, b: i64, p: i64, bytes: &[u8]) -> u32 {
     h.finalize()
 }
 pub(super) fn decode(version: i64, data: &[u8]) -> Result<Record> {
+    let (branch, parent) = checked_header(version, data)?;
+    unpack(version, branch, parent, &data[20..])
+}
+
+// Keep the checksum check even for records outside the selected lineage.
+pub(super) fn checked_header(version: i64, data: &[u8]) -> Result<(i64, i64)> {
     ensure!(data.len() >= 20, "short record");
     let branch = i64::from_le_bytes(data[..8].try_into()?);
     let parent = i64::from_le_bytes(data[8..16].try_into()?);
@@ -59,7 +65,7 @@ pub(super) fn decode(version: i64, data: &[u8]) -> Result<Record> {
         checksum(version, branch, parent, &data[20..]) == crc,
         "damaged record {version}"
     );
-    unpack(version, branch, parent, &data[20..])
+    Ok((branch, parent))
 }
 pub(super) fn unpack(version: i64, branch: i64, parent: i64, bytes: &[u8]) -> Result<Record> {
     ensure!(

@@ -62,7 +62,7 @@ The client reads the shard tip, catches up its replica and checks the requested 
 
 ## Branch and replay through the coordinator
 
-Use the same shard and a dedicated replica on each client. The coordinator supports `fork`, `start_replay`, `resume_replay` and [decision comparisons](agent.md#inspect-individual-decisions). Add a unique unsigned `id` to each `fork` or `start_replay` request. The two operations share one ID space per shard, separate from batch IDs.
+Use the same shard and a dedicated replica on each client. The coordinator supports `fork`, `start_replay`, `resume_replay` and [decision comparisons](agent.md#inspect-individual-decisions). Add a unique unsigned `id` to each `fork` or `start_replay` request. For a retryable replay page, give `resume_replay` a fresh ID as well. These operations share one ID space per shard, separate from batch IDs.
 
 For example, start at version 2 of a seeded pricing demo and replay the original orders through version 50.
 
@@ -70,7 +70,7 @@ For example, start at version 2 of a seeded pricing demo and replay the original
 yearwood cluster config.json east east.db '{"op":"start_replay","id":9,"from":2,"tip":50,"replacement":{"op":"function","name":"price","source":"pub pure fn apply(total: Int, units: Int) -> Int { if units >= 3 { total - total / 10 } else { total } }"}}'
 ```
 
-Use the returned branch in a request such as `{"op":"resume_replay","branch":207,"limit":40}`. Each successful call advances one page or returns the completed checkpoint. Continue until `through` equals `tip`. Pass the final checkpoint version to `impact`. The original branch stays writable throughout.
+Use the returned branch in a request such as `{"op":"resume_replay","branch":207,"limit":40,"id":10}`. Advance the ID for each new page. Repeat the same ID and body after a lost reply. A completed replay returns its final checkpoint without writing a new receipt. Continue until `through` equals `tip`. Pass the final checkpoint version to `impact`. The original branch stays writable throughout.
 
 The client plans the changes against a synchronized replica. A single conditional etcd transaction publishes the commit, new cursor and branch creation receipt together. Retrying creation after losing a reply returns the same branch even on another client. Reusing an ID with different input fails. Use a [coordinated backup](#recover-a-coordinated-history) when recovering the cluster. A database export contains the branches and checkpoints but omits the coordinator's branch creation receipts.
 
@@ -136,7 +136,7 @@ addresses=127.0.0.1:7400,127.0.0.1:7401
 yearwood cluster-call "$scope" "$addresses" '{"op":"head","branch":0}'
 ```
 
-The client checks the scope on each authenticated connection before sending the request. It tries up to eight numeric addresses in order. If no endpoint confirms a mutation, keep the same ID and payload for the retry. A timed-out replay may already have advanced a page. Resume from its latest checkpoint.
+The client checks the scope on each authenticated connection before sending the request. It tries up to eight numeric addresses in order. If no endpoint confirms a mutation, keep the same ID and payload for the retry. Without a page ID, a timed-out replay may already have advanced. Its next call continues from the latest checkpoint.
 
 The service catches up before announcing its address. Current heads and writes require a majority. The service can answer queries about versions it has already verified during a quorum outage. For newer versions it first catches up, then checks the certificate grant against the requested branch. A local replica can lag.
 

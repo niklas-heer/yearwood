@@ -31,7 +31,7 @@ Yearwood uses Morrow 1.1.0, an empty host linker and 1,024 units of execution fu
 
 Use `start_replay` with a replacement `function` or booking `rule`. Keep its returned branch ID. Repeat `resume_replay` until `through` equals `tip`. Each page commits its checkpoint with the recalculated rows. Restarting after a lost reply continues from the latest checkpoint. The final call is safe to repeat. Starting again creates a separate branch.
 
-The source tip stays fixed. Replay skips sibling writes, old receipts, checkpoints and definitions of the function being replaced. Other definitions run in their original order. Pick commit boundaries for the endpoints if you need whole transactions. Between endpoints, replay keeps each source transaction together. The page size targets 256 global versions by default and accepts 1 to 10,000. One larger transaction can exceed the target. Working memory depends on page contents and fork depth. Earlier pages remain visible if a later page fails. Writing directly to the replay branch replaces its checkpoint and ends resumability.
+The source tip stays fixed. Replay skips sibling writes, old receipts, checkpoints and definitions of the function being replaced. Other definitions run in their original order. Pick commit boundaries for the endpoints if you need whole transactions. Between endpoints, replay keeps each source transaction together. The page size targets 256 global versions by default and accepts 1 to 10,000. One larger transaction can exceed the target. When a page has no eligible commands, Yearwood keeps looking for work for up to 10,000 source versions. It finishes the transaction it reaches at that boundary. Working memory depends on page contents and fork depth. Earlier pages remain visible if a later page fails. Writing directly to the replay branch replaces its checkpoint and ends resumability.
 
 For `diff`, pass two versions where the table exists. Each change includes the key and both row values. A missing row appears as null. Pass `next` as `after` until it is null, including after an empty page. The limit controls input keys per side. Inspect function revisions with `at` when two equal rows came from different code.
 
@@ -42,7 +42,7 @@ mkdir -p scratch
 TMPDIR="$PWD/scratch" cargo run --locked --release --example replay
 ```
 
-One local Linux run under a 256 MB memory limit with swap disabled replayed 1,000,000 calls over 1,001 pages in 25.48 seconds. The counter ended at 1,000,000 on the original branch and 2,000,000 on the replay branch. The process peaked at 43,748 KiB RSS. Verification ran after the timer stopped. The same test ran out of memory when the temporary file lived on tmpfs.
+A local Linux run used a 256 MB memory limit with swap disabled. It replayed 1,000,000 calls over 1,001 pages in 25.48 seconds. The counter ended at 1,000,000 on the original branch and 2,000,000 on the replay branch. The process peaked at 43,748 KiB RSS. Verification ran after the timer stopped. The same test ran out of memory when the temporary file lived on tmpfs.
 
 ## Abort a batch on a failed condition
 

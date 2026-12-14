@@ -54,6 +54,40 @@ pub struct Impact {
     pub next_offset: Option<usize>,
 }
 
+// Compare persisted inputs by reference. In particular, avoid duplicating
+// entire vectors of arguments and outputs for each mapped command.
+fn same_input(before: &Command, after: &Command) -> bool {
+    use Command::*;
+    match (before, after) {
+        (
+            Mapped {
+                function: a,
+                columns: x,
+                ..
+            },
+            Mapped {
+                function: b,
+                columns: y,
+                ..
+            },
+        ) => a == b && x == y,
+        (
+            Checked {
+                function: a,
+                args: x,
+                ..
+            },
+            Checked {
+                function: b,
+                args: y,
+                ..
+            },
+        ) => a == b && x == y,
+        (Applied { call: a, .. }, Applied { call: b, .. }) => a == b,
+        _ => before == after,
+    }
+}
+
 impl Database {
     /// Compare one checkpoint to its source. Returns the preceding checkpoint
     /// on this branch. Sibling commits may occur between successive pages.
@@ -110,13 +144,10 @@ impl Database {
         let mut next = start;
         for entry in s.facts.range(base + 1..=through)? {
             let (version, data) = entry?;
-            let source = decode(version.value(), data.value())?;
-            if !visible
-                .get(&source.branch)
-                .is_some_and(|&v| source.version <= v)
-            {
+            let Some(source) = replay::visible_record(&visible, version.value(), data.value())?
+            else {
                 continue;
-            }
+            };
             let Some(cmd) = source.command.as_ref() else {
                 continue;
             };
@@ -125,14 +156,13 @@ impl Database {
             }
             ensure!(next < checkpoint, "missing replay result");
             let result = s.record(next)?;
-            ensure!(
-                result.branch == head.branch && result.command.is_some(),
-                "invalid replay result"
-            );
+            ensure!(result.branch == head.branch, "invalid replay result");
             // Compare the exact input even when a changed output is later overwritten.
             ensure!(
-                source.command.clone().and_then(Command::replay_command)
-                    == result.command.clone().and_then(Command::replay_command),
+                same_input(
+                    cmd,
+                    result.command.as_ref().context("missing replay command")?
+                ),
                 "replay inputs differ at {next}"
             );
             if matches!(

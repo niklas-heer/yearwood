@@ -43,4 +43,8 @@ I alternated the release binary at `885388b` with the grouped writer on the same
 
 ### Restore many small commits
 
-An archive with 1,000 separate buyer writes and 1,000 receipts took 1.608, 12.781 and 5.930 seconds to restore with the release build at `885388b`. The same archive took 0.080, 0.197 and 0.246 seconds with deferred flushes during the private rebuild. Exporting each restored file reproduced the input archive byte for byte. Timings include opening the CLI and verifying the rebuilt history. They exclude the comparison export. Large batches have a different cost profile.
+The archive contained 1,000 separate buyer writes and 1,000 receipts. Restores took 1.608, 12.781 and 5.930 seconds with the release build at `885388b`. The same archive took 0.080, 0.197 and 0.246 seconds with deferred flushes during the private rebuild. Exporting each restored file reproduced the input archive byte for byte. Timings include opening the CLI and verifying the rebuilt history. They exclude the comparison export. Large batches have a different cost profile.
+
+### Retry an unchanged booking
+
+A repeated booking and a completed replay now return the recorded result without flushing an empty transaction. On one local plaintext service I created a buyer and a ten-seat show, booked one seat and repeated the same request over one connection. After ten warmups I timed 500 replies and checked each against the original. The head stayed at version 3. Median latency fell from 1.097 ms at `b30836a` to 0.037 ms. The 99th percentile fell from 2.942 to 0.126 ms.

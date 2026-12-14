@@ -116,7 +116,7 @@ fn branch_operation(
     transport: &mut Transport,
     mut request: Value,
 ) -> Result<Value> {
-    let identity = if request["op"] == "resume_replay" {
+    let identity = if request["op"] == "resume_replay" && request.get("id").is_none() {
         None
     } else {
         let id = request
@@ -124,7 +124,7 @@ fn branch_operation(
             .context("missing request")?
             .remove("id")
             .and_then(|v| v.as_u64())
-            .context("branch creation requires an unsigned id")?;
+            .context("branch operation requires an unsigned id")?;
         let hash: [u8; 32] = Sha256::digest(serde_json::to_vec(&request)?).into();
         Some((id, hash))
     };
