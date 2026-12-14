@@ -190,7 +190,7 @@ fn main() -> Result<()> {
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "disk")]
     let usage = format!(
-        "{USAGE}\nyearwood refunds DB CHECKPOINT FUNCTION CUSTOMER_COLUMN NEW_HTML\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM | agent-isolated DB FROM | agent-resume DB BRANCH\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood snapshot ADDRESS NEW_ARCHIVE [CURSOR] | export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore|protect|recover --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood partition CONFIG DATABASE CACHE_DIR JSON\nyearwood cluster-backup CONFIG SCOPE NEW_ARCHIVE | cluster-restore CONFIG NEW_SCOPE ARCHIVE SHA256\nyearwood cluster CONFIG SHARD FILE JSON\nyearwood cluster-serve CONFIG SHARD REPLICA ADDRESS | cluster-call SCOPE ADDRESSES JSON\nUse - in place of JSON to read one request from stdin."
+        "{USAGE}\nyearwood refunds DB CHECKPOINT FUNCTION CUSTOMER_COLUMN NEW_HTML\nyearwood impact-stream DB CHECKPOINT\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM | agent-isolated DB FROM | agent-resume DB BRANCH\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood snapshot ADDRESS NEW_ARCHIVE [CURSOR] | export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore|protect|recover --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood partition CONFIG DATABASE CACHE_DIR JSON\nyearwood cluster-backup CONFIG SCOPE NEW_ARCHIVE | cluster-restore CONFIG NEW_SCOPE ARCHIVE SHA256\nyearwood cluster CONFIG SHARD FILE JSON\nyearwood cluster-serve CONFIG SHARD REPLICA ADDRESS | cluster-call SCOPE ADDRESSES JSON\nUse - in place of JSON to read one request from stdin."
     );
     #[cfg(not(feature = "disk"))]
     let usage = USAGE;
@@ -202,6 +202,21 @@ fn main() -> Result<()> {
         return Ok(());
     }
     match args.as_slice() {
+        #[cfg(feature = "disk")]
+        [cmd, path, checkpoint] if cmd == "impact-stream" => {
+            use std::io::{BufWriter, Write};
+            let db = yearwood::relational::Database::open(Path::new(path))?;
+            let mut output = BufWriter::new(std::io::stdout().lock());
+            let summary = db.stream_impact(checkpoint.parse()?, |change| {
+                serde_json::to_writer(&mut output, &change)?;
+                output.write_all(b"\n")?;
+                Ok(())
+            })?;
+            serde_json::to_writer(&mut output, &serde_json::json!({"summary":summary}))?;
+            output.write_all(b"\n")?;
+            output.flush()?;
+            Ok(())
+        }
         #[cfg(feature = "disk")]
         [cmd, config, shard, path, address] if cmd == "cluster-serve" => {
             cluster::serve(config.clone(), shard.clone(), Path::new(path), address)

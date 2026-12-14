@@ -236,3 +236,45 @@ fn decision_comparison_retains_overwritten_charges_and_skips_siblings() -> Resul
     assert_eq!(impact.changes[0].after, Value::Integer(220));
     Ok(())
 }
+
+#[cfg(feature = "disk")]
+#[test]
+fn streamed_decisions_match_every_sample_and_final_totals() -> Result<()> {
+    use yearwood::relational::Database;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("shop");
+    let mut db = Database::create(&path)?;
+    db.write(0, &[function("price * quantity")])?;
+    db.write(0, &vec![prices(200); 3])?;
+    let p = db.start_replay(1, 4, function("price * quantity - 20"))?;
+    let end = db.resume_replay(p.branch, 256)?;
+    let mut expected = Vec::new();
+    let mut offset = 0;
+    let summary = loop {
+        let page = db.impact(end.version, offset, 73)?;
+        expected.extend(page.changes.iter().map(|change| json!(change)));
+        let Some(next) = page.next_offset else {
+            break json!({"summary":{"previous":page.previous,"totals":page.totals}});
+        };
+        offset = next;
+    };
+    assert_eq!(expected.len(), 600);
+    assert!(
+        db.stream_impact(end.version, |_| anyhow::bail!("consumer stopped"))
+            .is_err()
+    );
+    drop(db);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_yearwood"))
+        .arg("impact-stream")
+        .arg(path)
+        .arg(end.version.to_string())
+        .output()?;
+    assert!(output.status.success());
+    let mut lines: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(lines.pop(), Some(summary));
+    assert_eq!(lines, expected);
+    Ok(())
+}

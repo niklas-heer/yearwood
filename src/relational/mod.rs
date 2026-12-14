@@ -10,8 +10,8 @@ mod disk;
 #[cfg(feature = "disk")]
 pub use disk::{
     BranchReply, BranchRequest, Commit, CommitPage, Cursor, Database, DatabaseOptions,
-    DecisionChange, Diff, Difference, Impact, Join, JoinedRow, Progress, Proposal, RangePage,
-    RangeQuery, Totals, WriteRequest,
+    DecisionChange, Diff, Difference, Impact, ImpactSummary, Join, JoinedRow, Progress, Proposal,
+    RangePage, RangeQuery, Totals, WriteRequest,
 };
 
 mod functions;

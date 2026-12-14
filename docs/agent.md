@@ -56,6 +56,12 @@ Use `{"op":"impact","checkpoint":253129,"limit":20}` with your own checkpoint nu
 
 Each reply covers one checkpoint. It lists changed decisions and totals by function. Integer sums use decimal strings to preserve precision. When `next_offset` is present, repeat the request with that `offset` to see more changes. Count the totals only once per checkpoint. Follow `previous` until it is null, including across empty pages. The latest checkpoint comes first. The same operation works through the CLI, service and cluster client.
 
+### Stream all changes in a checkpoint
+
+For an offline export, run `yearwood impact-stream DB CHECKPOINT > changes.jsonl` with a closed database and the replay checkpoint number. Each changed decision occupies one line in source order. The last line has a `summary` with totals and the previous checkpoint. Require a successful exit and that final line before using the output. A late read or output error can leave a partial stream.
+
+The Rust equivalent is `Database::stream_impact`. Its callback can stop the scan by returning an error. Both interfaces read each pair once. Use `impact` for a small sample. Each call to `impact` recomputes the totals for that checkpoint.
+
 ## Run untrusted code on a disposable copy
 
 On Linux with user namespaces, bubblewrap, prlimit and GNU timeout, run `yearwood agent-isolated DB FROM`. Use the same JSON stream as `agent`. The operator exports and verifies a private copy before launching the worker. The agent can read **the entire copy**, including other branches. Give it only data it may see.

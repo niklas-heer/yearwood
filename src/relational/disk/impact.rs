@@ -54,6 +54,12 @@ pub struct Impact {
     pub next_offset: Option<usize>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct ImpactSummary {
+    pub previous: Option<Version>,
+    pub totals: BTreeMap<String, Totals>,
+}
+
 // Compare persisted inputs by reference. In particular, avoid duplicating
 // entire vectors of arguments and outputs for each mapped command.
 fn same_input(before: &Command, after: &Command) -> bool {
@@ -181,16 +187,45 @@ impl Database {
     /// Offset and limit only affect the changed-decision sample.
     pub fn impact(&self, checkpoint: Version, offset: usize, limit: usize) -> Result<Impact> {
         ensure!((1..=256).contains(&limit), "invalid impact limit");
-        let mut page = Impact {
-            previous: None,
-            totals: BTreeMap::new(),
-            changes: Vec::new(),
-            next_offset: None,
-        };
+        let mut changes = Vec::new();
+        let end = offset.saturating_add(limit);
+        let summary = self.visit_changes(checkpoint, offset..end, |change| {
+            changes.push(change);
+            Ok(())
+        })?;
+        let count = summary.totals.values().map(|t| t.changed).sum::<u64>();
+        Ok(Impact {
+            previous: summary.previous,
+            totals: summary.totals,
+            changes,
+            next_offset: (count > end as u64).then_some(end),
+        })
+    }
+
+    /// Emit all changes for one checkpoint in source order. The summary
+    /// is returned only after every pair has passed the input checks.
+    pub fn stream_impact(
+        &self,
+        checkpoint: Version,
+        visit: impl FnMut(DecisionChange) -> Result<()>,
+    ) -> Result<ImpactSummary> {
+        self.visit_changes(checkpoint, 0..usize::MAX, visit)
+    }
+
+    fn visit_changes(
+        &self,
+        checkpoint: Version,
+        range: std::ops::Range<usize>,
+        mut visit: impl FnMut(DecisionChange) -> Result<()>,
+    ) -> Result<ImpactSummary> {
+        let mut by_function = BTreeMap::<String, Totals>::new();
         let mut count = 0;
-        page.previous = self.compare_replay(checkpoint, |a, b| {
-            let mut add = |name: &str, i, before: Value, after: Value| {
-                let totals = page.totals.entry(name.to_owned()).or_default();
+        let previous = self.compare_replay(checkpoint, |a, b| {
+            let mut add = |name: &str, i, before: Value, after: Value| -> Result<()> {
+                let totals = match by_function.get_mut(name) {
+                    Some(t) => t,
+                    None => by_function.entry(name.to_owned()).or_default(),
+                };
                 if let (Value::Integer(x), Value::Integer(y)) = (&before, &after) {
                     totals.add(*x, *y);
                 } else {
@@ -198,22 +233,19 @@ impl Database {
                     totals.changed += u64::from(before != after);
                 }
                 if before != after {
-                    if count >= offset {
-                        if page.changes.len() < limit {
-                            page.changes.push(DecisionChange {
-                                source: a.version,
-                                replayed: b.version,
-                                offset: i,
-                                function: name.into(),
-                                before,
-                                after,
-                            });
-                        } else {
-                            page.next_offset.get_or_insert(count);
-                        }
+                    if range.contains(&count) {
+                        visit(DecisionChange {
+                            source: a.version,
+                            replayed: b.version,
+                            offset: i,
+                            function: name.into(),
+                            before,
+                            after,
+                        })?;
                     }
                     count += 1;
                 }
+                Ok(())
             };
             match (&a.command, &b.command) {
                 (
@@ -226,7 +258,7 @@ impl Database {
                 ) => {
                     ensure!(x.len() == y.len(), "mismatched map results");
                     for (i, (&x, &y)) in x.iter().zip(y).enumerate() {
-                        add(function, i, Value::Integer(x), Value::Integer(y));
+                        add(function, i, Value::Integer(x), Value::Integer(y))?;
                     }
                 }
                 (
@@ -241,7 +273,7 @@ impl Database {
                         0,
                         x.get(col).context("missing source value")?.clone(),
                         y.get(col).context("missing replay value")?.clone(),
-                    );
+                    )?;
                 }
                 (Some(Command::Book { .. }), Some(Command::Book { .. })) => {
                     let answer = |r: &Record| -> Result<Value> {
@@ -250,12 +282,15 @@ impl Database {
                             r.outcome.context("missing booking decision")?.decision
                         )))
                     };
-                    add("$booking", 0, answer(a)?, answer(b)?);
+                    add("$booking", 0, answer(a)?, answer(b)?)?;
                 }
                 _ => anyhow::bail!("invalid decision pair"),
             }
             Ok(())
         })?;
-        Ok(page)
+        Ok(ImpactSummary {
+            previous,
+            totals: by_function,
+        })
     }
 }

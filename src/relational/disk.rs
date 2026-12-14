@@ -23,7 +23,7 @@ pub use query::{Join, JoinedRow, RangePage, RangeQuery};
 mod replay;
 pub use archive::{Commit, CommitPage, Cursor};
 use codec::*;
-pub use impact::{DecisionChange, Impact, Totals};
+pub use impact::{DecisionChange, Impact, ImpactSummary, Totals};
 pub use replay::{BranchReply, BranchRequest, Diff, Difference, Progress};
 
 type Change = (i64, u8, u64, i64);
