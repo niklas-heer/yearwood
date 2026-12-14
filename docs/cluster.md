@@ -98,7 +98,7 @@ Add an `objects` field inside the chosen shard configuration. For a test with an
 {"bucket":"cluster-objects","endpoint_url":"http://127.0.0.1:5000"}
 ```
 
-For regional S3 use `aws_region` in place of `endpoint_url`. Both modes need uv and boto3. Each new commit becomes an immutable object under `commits/sha256/`. The client checks the stored bytes before publishing the digest and size in etcd. Readers check both before applying a commit. Existing inline entries remain readable. The object limit is 8 MiB of compact JSON per commit. Seeding from a local writer also has a 4 MiB limit on stored record bytes per commit.
+For regional S3 use `aws_region` in place of `endpoint_url`. Both modes need uv and boto3. Each new commit uses one or more immutable objects under `commits/sha256/`. The client checks the stored bytes before publishing the digest and size in etcd. Readers check both before applying a commit. Existing inline entries remain readable. Each object holds up to 8 MiB. The transport accepts up to eight parts per commit, or 64 MiB of compact JSON with non-ASCII characters escaped. For multiple parts it checks each part and the assembled length and digest. Allow memory for the complete transaction on both sides. Larger embedded transactions still need offline transfer.
 
 Keep the bucket available to every client and protect it separately from the directory and etcd keys. A lost comparison can leave an unused object. Yearwood never deletes one. A missing object stops a replica at the last verified commit. Repair it from a trusted copy with the same digest. The bucket now holds live history. Take independent backups.
 
@@ -109,7 +109,7 @@ uv run --no-project --with boto3==1.44.23 --with 'moto[server]==5.2.7' \
   python -B tools/test_cluster.py target/release/yearwood "$(command -v etcd)" --objects
 ```
 
-The test seeds a commit larger than the inline limit, corrupts it, removes it and restores it. It checks that a new replica stays empty until repair. A second client then compares 51,200 recalculated charges.
+The test seeds a commit larger than the inline limit, corrupts it, removes it and restores it. It checks that a new replica stays empty until repair. A second client then compares 51,200 recalculated charges. The test adds a nine-megabyte transaction, backs up the whole scope, deletes the live objects and restores from a separate bucket.
 
 ## Serve a shard to application clients
 

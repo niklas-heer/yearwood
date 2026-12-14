@@ -304,7 +304,12 @@ pub fn serve(config: String, shard: String, path: &Path, address: &str) -> Resul
             } else if op == "changes" {
                 let remote = transport.head()?;
                 transport.catch_up(db, remote)?;
-                json!(db.replica_commit(serde_json::from_value(request["after"].clone())?)?)
+                crate::service::changes(
+                    db,
+                    serde_json::from_value(request["after"].clone())?,
+                    serde_json::from_value(request["offset"].clone())?,
+                    true,
+                )?
             } else {
                 execute(db, &mut transport, request.clone())?
             };

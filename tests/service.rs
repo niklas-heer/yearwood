@@ -432,3 +432,69 @@ fn live_snapshot_stops_at_one_committed_prefix_and_rejects_divergence() -> Resul
     assert_eq!(std::fs::read(current)?, std::fs::read(offline)?);
     Ok(())
 }
+
+#[test]
+fn large_stdin_transaction_reaches_snapshot_and_follower_as_one_commit() -> Result<()> {
+    use std::time::{Duration, Instant};
+    use yearwood::relational::{Commit, Database};
+    let dir = tempdir()?;
+    let source = dir.path().join("source");
+    let replica = dir.path().join("replica");
+    init(&source)?;
+    Database::create_replica(&replica)?;
+    let mut commands =
+        vec![json!({"op":"create_table","table":"notes","schema":{"columns":{"text":"text"}}})];
+    for key in 0..300 {
+        commands.push(json!({"op":"put","table":"notes","key":key.to_string(),"values":{"text":"x".repeat(30000)}}));
+    }
+    let mut child = yearwood(&["run", path(&source)?, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    serde_json::to_writer(
+        child.stdin.take().unwrap(),
+        &json!({"op":"write_once","id":7,"expected":0,"branch":0,"commands":commands}),
+    )?;
+    assert!(child.wait()?.success());
+    let writer = Database::open(&source)?;
+    let tip = writer.cursor()?;
+    let base = Database::genesis_cursor();
+    assert_eq!(tip.0, 302);
+    assert_eq!(writer.next_commit(base)?.unwrap().cursor()?, tip);
+    let interrupted = Commit::fetch(base, |offset| {
+        if offset == 0 {
+            writer.commit_page(base, 0, false)
+        } else {
+            Ok(None)
+        }
+    });
+    assert!(interrupted.is_err());
+    let repeated = Commit::fetch(base, |_| writer.commit_page(base, 0, false));
+    assert!(repeated.is_err());
+    let offline = dir.path().join("offline");
+    writer.export(&offline)?;
+    drop(writer);
+    let server = Server::start(&source)?;
+    let live = dir.path().join("live");
+    assert!(
+        yearwood(&["snapshot", &server.address, path(&live)?])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(std::fs::read(live)? == std::fs::read(offline)?);
+    let follower = Server::launch(&["follow", path(&replica)?, "127.0.0.1:0", &server.address])?;
+    let mut client = follower.client()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let reply = client.call(json!({"op":"cursor"}))?;
+        if reply["ok"] == json!(tip) {
+            break;
+        }
+        assert_eq!(reply["ok"], json!(base));
+        ensure!(Instant::now() < deadline, "large commit stalled");
+        thread::sleep(Duration::from_millis(25));
+    }
+    drop(follower);
+    Database::open(&replica)?.verify()
+}

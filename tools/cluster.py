@@ -21,6 +21,7 @@ def canonical(value):
 
 
 MAX_BODY = 8 * 1024 * 1024
+MAX_PARTS = 8
 
 
 class Objects:
@@ -63,6 +64,17 @@ class Objects:
             raise ValueError("configure a bucket and one object store endpoint")
 
     def get(self, ref):
+        if "parts" in ref:
+            parts = ref["parts"]
+            if not isinstance(parts, list) or not 2 <= len(parts) <= MAX_PARTS:
+                raise ValueError("invalid commit part count")
+            data = b"".join(self.get_part(part) for part in parts)
+            if len(data) != ref["size"] or hashlib.sha256(data).hexdigest() != ref["sha256"]:
+                raise ValueError("damaged commit object sequence")
+            return data
+        return self.get_part(ref)
+
+    def get_part(self, ref):
         digest = ref["sha256"]
         size = ref["size"]
         if not re.fullmatch("[0-9a-f]{64}", digest) or type(size) is not int or not 0 < size <= MAX_BODY:
@@ -74,10 +86,19 @@ class Objects:
         return data
 
     def put(self, data):
+        if not 0 < len(data) <= MAX_BODY * MAX_PARTS:
+            raise ValueError("commit exceeds the 64 MiB object transport limit")
+        parts = [self.put_part(data[i : i + MAX_BODY]) for i in range(0, len(data), MAX_BODY)]
+        ref = (
+            parts[0]
+            if len(parts) == 1
+            else {"size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "parts": parts}
+        )
+        return canonical({"object": ref})
+
+    def put_part(self, data):
         from botocore.exceptions import ClientError
 
-        if not 0 < len(data) <= MAX_BODY:
-            raise ValueError("commit exceeds the 8 MiB object limit")
         digest = hashlib.sha256(data).hexdigest()
         try:
             self.client.put_object(Bucket=self.bucket, Key="commits/sha256/" + digest, Body=data, IfNoneMatch="*")
@@ -85,8 +106,8 @@ class Objects:
             if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
                 raise
         ref = {"sha256": digest, "size": len(data)}
-        self.get(ref)
-        return canonical({"object": ref})
+        self.get_part(ref)
+        return ref
 
 
 def valid_name(name):

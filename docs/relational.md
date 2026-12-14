@@ -17,7 +17,7 @@ Use synthetic labels. Earlier names and rule sources stay in history. You can al
 
 ## Use the CLI or a local service
 
-Build with default features and run these commands from the project root. Each invocation of `run` prints one JSON value. An error goes to stderr with a nonzero exit code.
+Build with default features and run these commands from the project root. Each invocation of `run` prints one JSON value. Use `-` as the JSON argument to read a request from standard input, for example `yearwood run shop.db - < batch.json`. This also works for `cluster`, `partition`, `cluster-call` and `commit`. Network request limits still apply. An error goes to stderr with a nonzero exit code.
 
 ```sh
 cargo build --locked

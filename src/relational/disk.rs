@@ -21,7 +21,7 @@ mod impact;
 mod query;
 pub use query::{Join, JoinedRow, RangePage, RangeQuery};
 mod replay;
-pub use archive::{Commit, Cursor};
+pub use archive::{Commit, CommitPage, Cursor};
 use codec::*;
 pub use impact::{DecisionChange, Impact, Totals};
 pub use replay::{BranchReply, BranchRequest, Diff, Difference, Progress};

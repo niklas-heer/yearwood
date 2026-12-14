@@ -20,7 +20,9 @@ fn line<T: Serialize>(out: &mut impl Write, item: &T) -> Result<()> {
 }
 fn read<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T> {
     let mut bytes = Vec::new();
-    input.take(16 * 1024 * 1024).read_until(b'\n', &mut bytes)?;
+    input
+        .take(64 * 1024 * 1024 + 1)
+        .read_until(b'\n', &mut bytes)?;
     ensure!(
         bytes.last() == Some(&b'\n'),
         "truncated or oversized archive entry"

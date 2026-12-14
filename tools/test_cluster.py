@@ -523,6 +523,19 @@ def check_objects(work, exe, group, call):
         assert result["totals"]["price"]["changed"] == 51200 and result["totals"]["price"]["increases"] == "51200"
         for file in (reader, other):
             subprocess.run([exe, "verify", file], check=True)
+        # Extend this history with a single commit larger than a transport part.
+        commands = [{"op": "create_table", "table": "notes", "schema": {"columns": {"text": "text"}}}]
+        commands.extend(
+            {"op": "put", "table": "notes", "key": str(i), "values": {"text": "x" * 30000}} for i in range(300)
+        )
+        write = {"op": "write_once", "branch": 0, "expected": 65, "commands": commands, "id": 900}
+        receipt = json.loads(
+            subprocess.check_output(
+                [exe, "cluster", config, "big", reader, "-"], input=json.dumps(write), text=True, timeout=30
+            )
+        )
+        assert receipt[0] > 300
+        assert call(other, head, "big", config) == receipt[0]
         client.create_bucket(Bucket="backups")
         opts = ["--cluster-config", config, "--endpoint-url", url]
         manifest = subprocess.check_output(
@@ -540,6 +553,8 @@ def check_objects(work, exe, group, call):
         )
         cold = work / "cold"
         subprocess.run([exe, "replica", cold], check=True)
+        assert call(cold, head, "again", config) == receipt[0]
+        assert call(cold, {"op": "at", "version": receipt[0] - 1}, "again", config)["command"] == commands[-1]
         assert call(cold, start, "again", config) == p
         assert call(cold, {"op": "impact", "checkpoint": end["version"], "limit": 1}, "again", config) == result
         print("Recovered large objects and coordinator receipts from a separate bucket")

@@ -331,7 +331,69 @@ pub struct Commit {
     pub(super) records: Vec<Record>,
     pub(super) digest: DigestBytes,
 }
+/// A bounded piece of one immutable commit. Never apply a page independently.
+#[derive(Serialize, Deserialize)]
+pub struct CommitPage {
+    tip: Cursor,
+    records: Vec<Record>,
+}
+
+impl CommitPage {
+    /// Compatibility with the original one-message changes protocol.
+    pub fn complete(self, after: Cursor) -> Result<Commit> {
+        ensure!(
+            self.records.first().and_then(|r| r.version.checked_sub(1)) == Some(after.0)
+                && self.records.last().map(|r| r.version) == Some(self.tip.0),
+            "commit requires paged transfer"
+        );
+        Ok(Commit {
+            records: self.records,
+            digest: self.tip.1,
+        })
+    }
+}
+
 impl Commit {
+    /// Reassemble a single transaction. Application and snapshot publication
+    /// both check the digest before making any part of it visible.
+    pub fn fetch(
+        after: Cursor,
+        mut page: impl FnMut(usize) -> Result<Option<CommitPage>>,
+    ) -> Result<Option<Self>> {
+        let Some(mut part) = page(0)? else {
+            return Ok(None);
+        };
+        let tip = part.tip;
+        ensure!(
+            after.0 >= 0 && tip.0 > after.0 && tip.0 - after.0 <= MAX_BATCH as i64 + 1,
+            "invalid commit boundary"
+        );
+        let count = usize::try_from(tip.0 - after.0)?;
+        let mut records = Vec::with_capacity(count);
+        loop {
+            ensure!(
+                part.tip == tip
+                    && !part.records.is_empty()
+                    && part.records.len() <= count - records.len(),
+                "invalid commit page"
+            );
+            for record in part.records {
+                ensure!(
+                    record.version == after.0 + records.len() as i64 + 1,
+                    "gap in commit page"
+                );
+                records.push(record);
+            }
+            if records.len() == count {
+                return Ok(Some(Self {
+                    records,
+                    digest: tip.1,
+                }));
+            }
+            part = page(records.len())?.context("missing commit page")?;
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(self.records.len() <= MAX_BATCH + 1, "oversized commit");
         for r in &self.records {
@@ -367,17 +429,22 @@ impl Database {
         Ok(true)
     }
     pub fn next_commit(&self, after: Cursor) -> Result<Option<Commit>> {
-        let s = self.snapshot()?;
-        ensure!(!s.replica, "expected a writable source");
-        Self::commit_after(s, after)
+        Commit::fetch(after, |offset| self.commit_page(after, offset, false))
     }
     /// Export committed facts from a cluster replica after checking the shard tip.
     pub fn replica_commit(&self, after: Cursor) -> Result<Option<Commit>> {
-        let s = self.snapshot()?;
-        ensure!(s.replica, "expected a replica");
-        Self::commit_after(s, after)
+        Commit::fetch(after, |offset| self.commit_page(after, offset, true))
     }
-    fn commit_after(s: Snapshot, after: Cursor) -> Result<Option<Commit>> {
+
+    /// Offset counts records in the commit immediately following `after`.
+    pub fn commit_page(
+        &self,
+        after: Cursor,
+        offset: usize,
+        replica: bool,
+    ) -> Result<Option<CommitPage>> {
+        let s = self.snapshot()?;
+        ensure!(s.replica == replica, "wrong source role for transfer");
         ensure!(
             after.0 >= 0 && s.digest(after.0)? == after.1,
             "history diverged at {}",
@@ -389,21 +456,23 @@ impl Database {
         };
         let tip = tip.value();
         ensure!(tip - after.0 <= MAX_BATCH as i64 + 1, "oversized commit");
+        ensure!(offset < (tip - after.0) as usize, "invalid commit offset");
+        let start = from + offset as i64;
         let mut records = Vec::new();
         let mut size = 0;
-        for entry in s.facts.range(from..=tip)? {
+        for entry in s.facts.range(start..=tip)? {
             let (v, data) = entry?;
+            ensure!(v.value() == start + records.len() as i64, "gap in history");
             size += data.value().len();
-            ensure!(
-                size <= 4 * 1024 * 1024,
-                "commit exceeds service limit, use file sync"
-            );
+            if size > 4 * 1024 * 1024 {
+                break;
+            }
             records.push(decode(v.value(), data.value())?);
         }
-        ensure!(records.len() == (tip - after.0) as usize, "short history");
-        Ok(Some(Commit {
+        ensure!(!records.is_empty(), "short or oversized history record");
+        Ok(Some(CommitPage {
             records,
-            digest: digest.value(),
+            tip: (tip, digest.value()),
         }))
     }
     /// The caller must trust the source. A hash chain cannot authenticate a writer.

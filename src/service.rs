@@ -497,6 +497,22 @@ pub fn follow(path: &Path, address: &str, source: SocketAddr) -> Result<()> {
     )
 }
 
+pub fn changes(
+    db: &Database,
+    after: Cursor,
+    offset: Option<usize>,
+    replica: bool,
+) -> Result<Value> {
+    let page = db.commit_page(after, offset.unwrap_or_default(), replica)?;
+    if offset.is_some() {
+        Ok(serde_json::to_value(page)?)
+    } else {
+        Ok(serde_json::to_value(
+            page.map(|p| p.complete(after)).transpose()?,
+        )?)
+    }
+}
+
 struct Peer(BufReader<Box<dyn tls::Wire>>);
 
 impl Peer {
@@ -505,6 +521,25 @@ impl Peer {
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         Ok(Self(BufReader::new(tls::connect(stream)?)))
+    }
+
+    fn changes(&mut self, after: Cursor) -> Result<Option<Commit>> {
+        const LIMIT: u64 = 8 * 1024 * 1024;
+        let result = Commit::fetch(after, |offset| {
+            self.call(
+                &json!({"op":"changes","after":after,"offset":offset}),
+                LIMIT,
+            )
+        });
+        // Older local writers reject the extra field. Older cluster gateways
+        // ignore it and return a whole commit without a page boundary.
+        if let Err(e) = &result
+            && (e.to_string().contains("unknown field `offset`")
+                || e.to_string().contains("missing field `tip`"))
+        {
+            return self.call(&json!({"op":"changes","after":after}), LIMIT);
+        }
+        result
     }
 
     fn call<T: serde::de::DeserializeOwned>(&mut self, request: &Value, limit: u64) -> Result<T> {
@@ -535,9 +570,7 @@ pub fn snapshot(address: SocketAddr, dest: &Path, target: Option<Cursor>) -> Res
     let current: Cursor = peer.call(&json!({"op":"cursor"}), 4096)?;
     let target = target.unwrap_or(current);
     ensure!(target.0 <= current.0, "writer behind requested cursor");
-    Database::snapshot_to(dest, target, |after| {
-        peer.call(&json!({"op":"changes","after":after}), 8 * 1024 * 1024)
-    })?;
+    Database::snapshot_to(dest, target, |after| peer.changes(after))?;
     println!("{}", json!(target));
     Ok(())
 }
@@ -545,9 +578,9 @@ pub fn snapshot(address: SocketAddr, dest: &Path, target: Option<Cursor>) -> Res
 fn follow_connection(mut replica: Database, source: SocketAddr) -> Result<()> {
     let mut peer = Peer::connect(source, IDLE)?;
     loop {
-        let request = json!({"op":"changes","after":replica.replica_cursor()?});
+        let after = replica.replica_cursor()?;
         let sent = Instant::now();
-        match peer.call::<Option<Commit>>(&request, 8 * 1024 * 1024)? {
+        match peer.changes(after)? {
             // Older writers return immediately when there are no changes.
             None => thread::sleep(POLL.saturating_sub(sent.elapsed())),
             Some(commit) => replica.apply_commit(commit)?,

@@ -101,7 +101,7 @@ When a reader catches up, the writer holds its empty `changes` reply for up to 2
 
 After a disconnect it logs the failure and reconnects after one second. A different history stops progress. Compare branch heads before relying on a recent write. The listening address means the service is available, even if the source is offline.
 
-Each transfer carries one commit. Use [file sync](relational.md#serve-reads-from-another-file) to seed a large replica or copy commits over 4 MiB of stored payload or 8 MiB of JSON. Stop the follower before running file sync. A source must be a writer on a numeric loopback address. Only connect to a trusted local process. The digest cannot authenticate the writer.
+Followers and snapshots fetch up to 4 MiB of stored records per page. Each request supplies the same previous cursor and a record offset. The receiver checks the boundary, record order and digest before publishing the complete transaction. It keeps one commit in memory. An interrupted transfer restarts at the last committed cursor. Older clients can still request one-message commits. Use [file sync](relational.md#serve-reads-from-another-file) to seed a large replica. Stop the follower before running file sync. A source must be a writer on a numeric loopback address. Only connect to a trusted local process. The digest cannot authenticate the writer.
 
 ## Restrict a client certificate
 

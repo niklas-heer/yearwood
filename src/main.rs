@@ -69,6 +69,7 @@ fn dispatch(
         Cursor,
         Changes {
             after: yearwood::relational::Cursor,
+            offset: Option<usize>,
         },
         Head {
             branch: Version,
@@ -149,7 +150,7 @@ fn dispatch(
         Operation::WriteOnce(request) => to_value(db.write_once(&request)?)?,
         Operation::Confirmed { cursor } => to_value(db.confirmed(cursor)?)?,
         Operation::Cursor => to_value(db.cursor()?)?,
-        Operation::Changes { after } => to_value(db.next_commit(after)?)?,
+        Operation::Changes { after, offset } => service::changes(db, after, offset, false)?,
         Operation::Head { branch } => to_value(db.head(branch)?)?,
         Operation::At { version } => to_value(db.at(version)?)?,
         Operation::View {
@@ -166,6 +167,21 @@ fn dispatch(
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    #[cfg(feature = "disk")]
+    let args = {
+        let mut args = args;
+        if matches!(
+            (args.first().map(String::as_str), args.len()),
+            (Some("run"), 3)
+                | (Some("cluster-call"), 4)
+                | (Some("cluster" | "partition" | "commit"), 5)
+        ) && let Some(input) = args.last_mut()
+            && input == "-"
+        {
+            *input = std::io::read_to_string(std::io::stdin().lock())?;
+        }
+        args
+    };
     if args == ["--version"] || args == ["-V"] {
         println!("yearwood {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -174,7 +190,7 @@ fn main() -> Result<()> {
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "disk")]
     let usage = format!(
-        "{USAGE}\nyearwood refunds DB CHECKPOINT FUNCTION CUSTOMER_COLUMN NEW_HTML\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM | agent-isolated DB FROM | agent-resume DB BRANCH\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood snapshot ADDRESS NEW_ARCHIVE [CURSOR] | export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore|protect|recover --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood partition CONFIG DATABASE CACHE_DIR JSON\nyearwood cluster-backup CONFIG SCOPE NEW_ARCHIVE | cluster-restore CONFIG NEW_SCOPE ARCHIVE SHA256\nyearwood cluster CONFIG SHARD FILE JSON\nyearwood cluster-serve CONFIG SHARD REPLICA ADDRESS | cluster-call SCOPE ADDRESSES JSON"
+        "{USAGE}\nyearwood refunds DB CHECKPOINT FUNCTION CUSTOMER_COLUMN NEW_HTML\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM | agent-isolated DB FROM | agent-resume DB BRANCH\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood snapshot ADDRESS NEW_ARCHIVE [CURSOR] | export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore|protect|recover --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood partition CONFIG DATABASE CACHE_DIR JSON\nyearwood cluster-backup CONFIG SCOPE NEW_ARCHIVE | cluster-restore CONFIG NEW_SCOPE ARCHIVE SHA256\nyearwood cluster CONFIG SHARD FILE JSON\nyearwood cluster-serve CONFIG SHARD REPLICA ADDRESS | cluster-call SCOPE ADDRESSES JSON\nUse - in place of JSON to read one request from stdin."
     );
     #[cfg(not(feature = "disk"))]
     let usage = USAGE;
