@@ -13,7 +13,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
     },
@@ -31,6 +31,34 @@ const QUEUE: usize = 64;
 const IDLE: Duration = Duration::from_secs(60);
 /// Stop waiting for the worker's answer after this long.
 const ANSWER: Duration = Duration::from_secs(30);
+
+const POLL: Duration = Duration::from_millis(250);
+
+/// Only connection threads wait here. A generation counter closes the
+/// race between checking the log and going to sleep.
+#[derive(Default)]
+struct Updates {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl Updates {
+    fn notify(&self) {
+        if let Ok(mut generation) = self.generation.lock() {
+            *generation = generation.wrapping_add(1);
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait(&self, before: u64) -> bool {
+        let Ok(current) = self.generation.lock() else {
+            return false;
+        };
+        self.changed
+            .wait_timeout_while(current, POLL, |generation| *generation == before)
+            .is_ok_and(|(generation, _)| *generation != before)
+    }
+}
 
 type Job = (String, SyncSender<Value>);
 
@@ -56,6 +84,7 @@ fn serve_with(path: &Path, address: &str, start: impl FnOnce() -> Result<()>) ->
     stdout.flush()?;
     drop(stdout);
 
+    let updates = Arc::new(Updates::default());
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else {
@@ -74,9 +103,10 @@ fn serve_with(path: &Path, address: &str, start: impl FnOnce() -> Result<()>) ->
             continue;
         }
         let jobs = jobs.clone();
+        let updates = Arc::clone(&updates);
         thread::spawn(move || {
             let _slot = slot;
-            let _ = connection(stream, &jobs);
+            let _ = connection(stream, &jobs, &updates);
         });
     }
     Ok(())
@@ -132,7 +162,7 @@ fn run(path: &Path, db: &mut Option<Database>, line: &str) -> Result<Value> {
     Ok(value)
 }
 
-fn connection(stream: TcpStream, jobs: &SyncSender<Job>) -> io::Result<()> {
+fn connection(stream: TcpStream, jobs: &SyncSender<Job>, updates: &Updates) -> io::Result<()> {
     stream.set_read_timeout(Some(IDLE))?;
     stream.set_write_timeout(Some(IDLE))?;
     let mut writer = stream.try_clone()?;
@@ -150,19 +180,40 @@ fn connection(stream: TcpStream, jobs: &SyncSender<Job>) -> io::Result<()> {
         } else if line.trim_ascii().is_empty() {
             continue;
         } else {
-            answer(&line, jobs)
+            answer(&line, jobs, updates)
         };
         send(&mut writer, &reply)?;
     }
 }
 
-fn answer(line: &[u8], jobs: &SyncSender<Job>) -> Value {
+fn answer(line: &[u8], jobs: &SyncSender<Job>, updates: &Updates) -> Value {
     let Ok(line) = std::str::from_utf8(line.trim_ascii()) else {
         return error("message is not UTF-8");
     };
-    if let Err(e) = serde_json::from_str::<Value>(line) {
-        return error(format!("invalid JSON: {e}"));
+    let request = match serde_json::from_str::<Value>(line) {
+        Ok(request) => request,
+        Err(e) => return error(format!("invalid JSON: {e}")),
+    };
+    let op = request.get("op").and_then(Value::as_str);
+    let before = if op == Some("changes") {
+        updates.generation.lock().ok().map(|g| *g)
+    } else {
+        None
+    };
+    let reply = dispatch_job(line, jobs);
+    if let Some(generation) = before
+        && reply.get("ok").is_some_and(Value::is_null)
+        && updates.wait(generation)
+    {
+        return dispatch_job(line, jobs);
     }
+    if matches!(op, Some("write" | "write_once" | "fork" | "replay")) && reply.get("ok").is_some() {
+        updates.notify();
+    }
+    reply
+}
+
+fn dispatch_job(line: &str, jobs: &SyncSender<Job>) -> Value {
     let (reply, answered) = mpsc::sync_channel(1);
     match jobs.try_send((line.to_owned(), reply)) {
         Ok(()) => {}
@@ -276,8 +327,10 @@ fn follow_connection(path: &Path, source: SocketAddr) -> Result<()> {
     let mut peer = Peer::connect(source, IDLE)?;
     loop {
         let request = json!({"op":"changes","after":replica.replica_cursor()?});
+        let sent = Instant::now();
         match peer.call::<Option<Commit>>(&request, 8 * 1024 * 1024)? {
-            None => thread::sleep(Duration::from_millis(250)),
+            // Older writers return immediately when there are no changes.
+            None => thread::sleep(POLL.saturating_sub(sent.elapsed())),
             Some(commit) => replica.apply_commit(commit)?,
         }
     }
@@ -310,6 +363,7 @@ pub fn commit([writer, a, b]: [SocketAddr; 3], request: WriteRequest) -> Result<
     let check = json!({"op":"confirmed","cursor":cursor});
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut status = [String::new(), String::new()];
+    let mut delay = Duration::from_millis(2);
     loop {
         for (i, reader) in [a, b].into_iter().enumerate() {
             let reply = Peer::connect(reader, Duration::from_millis(150))
@@ -327,6 +381,7 @@ pub fn commit([writer, a, b]: [SocketAddr; 3], request: WriteRequest) -> Result<
             status[0],
             status[1]
         );
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(50));
     }
 }

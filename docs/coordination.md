@@ -56,3 +56,7 @@ Only `yearwood commit` waits for a second copy. The writer remains the sole auth
 ## Measure confirmation time
 
 Build with `cargo build --locked --release` and run `python3 -B tools/commit_scale.py target/release/yearwood` with Python 3.10 or later. The [test](../tools/commit_scale.py) starts three services with temporary files. It times 20 sequential CLI calls including process startup. Between calls it checks each buyer on the confirming reader. It waits for both replicas, kills the services and verifies all three files.
+
+Two local Linux runs measured median confirmation times of 3.05 and 3.47 ms. The slowest calls took 4.55 and 20.78 ms. The writer wakes idle followers on service writes. The client starts checking immediately, then waits 2 ms between attempts and doubles the delay up to 50 ms.
+
+For comparison, two runs at commit `0cd5001` had medians of 131.50 and 221.74 ms. Idle followers checked the writer every 250 ms and the client checked confirmations every 50 ms. The timing includes both changes. These short runs used loopback, healthy readers and a single client.

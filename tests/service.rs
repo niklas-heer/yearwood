@@ -264,6 +264,16 @@ fn follower_catches_up_after_a_disconnect_and_rejects_writes() -> Result<()> {
         reads.call(json!({"op":"at","version":4}))?["ok"],
         reply["ok"][0]
     );
+    // Embedded writes cannot signal the network service. The fallback
+    // poll must still deliver them to an already connected follower.
+    Database::open(&db)?.write(
+        0,
+        &[yearwood::relational::Command::Buyer {
+            id: 11,
+            name: "Lee".into(),
+        }],
+    )?;
+    await_head(&mut reads, 5)?;
     Database::open(&reader)?.verify()
 }
 

@@ -69,6 +69,8 @@ yearwood follow reader.db 127.0.0.1:7401 127.0.0.1:7400
 
 The reader only opens its own file. It asks the writer for the next commit after its last version and SHA-256 digest. The writer checks that the digest matches its history. The reader checks the records and the next digest before committing them together. It serves the last committed version while catching up.
 
-The reader checks for changes every 250 ms when idle. After a disconnect it logs the failure and reconnects after one second. A different history stops progress. Compare branch heads before relying on a recent write. The listening address means the service is available, even if the source is offline.
+When a reader catches up, the writer holds its empty `changes` reply for up to 250 ms. A service write wakes the waiting connection, which checks the log again. The database worker remains free. The timer lets readers notice writes from a separate embedded process.
+
+After a disconnect it logs the failure and reconnects after one second. A different history stops progress. Compare branch heads before relying on a recent write. The listening address means the service is available, even if the source is offline.
 
 Each transfer carries one commit. Use [file sync](relational.md#serve-reads-from-another-file) to seed a large replica or copy commits over 4 MiB of stored payload or 8 MiB of JSON. Stop the follower before running file sync. A source must be a writer on a numeric loopback address. Only connect to a trusted local process. The digest cannot authenticate the writer.
