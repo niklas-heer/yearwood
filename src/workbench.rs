@@ -148,6 +148,12 @@ pub fn isolated(path: &Path, from: Version) -> Result<()> {
     Database::open(path)?.export(&archive)?;
     Database::restore(&archive, &copy)?;
     std::fs::remove_file(archive)?;
+    // RLIMIT_FSIZE measures absolute file length, including existing history.
+    let max_file = copy
+        .metadata()?
+        .len()
+        .checked_add(512 * 1024 * 1024)
+        .context("copy size overflow")?;
     let status = std::process::Command::new("/usr/bin/timeout")
         .env_clear()
         .args([
@@ -157,7 +163,7 @@ pub fn isolated(path: &Path, from: Version) -> Result<()> {
             "/usr/bin/prlimit",
             "--as=1073741824",
             "--cpu=30",
-            "--fsize=536870912",
+            &format!("--fsize={max_file}"),
             "--nofile=64",
             "--core=0",
             "--",
