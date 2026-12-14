@@ -18,4 +18,4 @@ A durable flush per small request limits concurrent clients. Each branch has a f
 
 - The archive and replica stream retain individual commit boundaries.
 - A storage failure can leave several clients uncertain. Retrying each original request resolves it.
-- A read or repeated branch ends the group.
+- A repeated branch ends the group. Concurrent readers can see the last committed snapshot until the whole group lands.

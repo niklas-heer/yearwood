@@ -138,7 +138,7 @@ yearwood cluster-call "$scope" "$addresses" '{"op":"head","branch":0}'
 
 The client checks the scope on each authenticated connection before sending the request. It tries up to eight numeric addresses in order. If no endpoint confirms a mutation, keep the same ID and payload for the retry. A timed-out replay may already have advanced a page. Resume from its latest checkpoint.
 
-The service catches up before announcing its address. Each operation checks the shard again. An unavailable majority prevents current reads and writes. You can still run an offline read on a closed local replica. It may lag.
+The service catches up before announcing its address. Current heads and writes require a majority. The service can answer queries about versions it has already verified during a quorum outage. For newer versions it first catches up, then checks the certificate grant against the requested branch. A local replica can lag.
 
 The service accepts the [JSON line protocol](service.md#protocol) with cluster operations. Run `seed` and `placement` directly as the operator. Run [online backup](s3.md#back-up-a-running-writer) from a local client with its own certificate. For a remote service, bind an explicit interface and use the matching IP address in the certificate. Keep the listener on a trusted network. Automated tests use loopback.
 

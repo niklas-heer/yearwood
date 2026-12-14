@@ -118,6 +118,8 @@ def main(exe):
                 assert "error" in request("head", branch=1)
                 assert "error" in request("at", version=1)
                 assert request("metrics")["ok"]["errors_total"] == 6
+                missing = request("schema", table="sales", version=0)
+                assert "error" in missing and "permission denied" not in missing["error"]
         # A table grant should expose a computed result without revealing
         # the source argument or allowing access to the underlying decision.
         cell = {"table": "sales", "key": "a", "column": "n"}

@@ -67,7 +67,7 @@ The service checks that each line is UTF-8 and valid JSON before it queues the r
 
 ## How it works
 
-One worker thread owns the database and runs requests one at a time. Each connection has its own thread, which sends requests to the worker through a bounded queue and waits for the answer.
+Local writers and followers use four read workers and one worker for mutations and metrics. Each connection waits for its previous reply before sending another request to a worker. Concurrent reads see a committed snapshot and can finish while a write is waiting for storage. A read that starts after a write reply sees that commit or a later one on the same service. A cluster gateway serializes operations through its coordinator session.
 
 The worker waits for the database to commit before it acknowledges a write. The tests kill the server after three acknowledged forks, restart it and check that the next fork gets ID 4.
 
@@ -75,7 +75,7 @@ If planning fails or panics, the transaction drops pending changes. A commit err
 
 ## Known limits
 
-- A request that hangs blocks the worker. Clients then see timeouts and busy errors, and the process needs a restart.
+- A request that hangs occupies one worker. A stalled writer blocks later writes. Clients then see timeouts and busy errors, and the process needs a restart.
 - A timeout does not tell the client whether the request was applied. Use [write_once](coordination.md) to retry a batch safely.
 - The process runs until it is stopped. It has no graceful shutdown.
 - The tests cover process termination. Power loss remains untested.
@@ -113,7 +113,7 @@ Set `YEARWOOD_ACL` to a private JSON file when starting a TLS listener. The serv
 
 With a policy, unlisted clients cannot connect. A restricted client can ask for service identity and the head of a listed branch. Reads require a version on that branch. The read list covers schema, get, select and range, including the joined table. Computed rows omit function arguments. Writes use `write_once` with only put and delete commands on listed tables. One forbidden command denies the whole request. A dedicated `{"replicate":true}` grant allows snapshots and replication of the **entire history** without write access. An explicit `{"admin":true}` grants full access, including replication, code installation and raw history. Without a policy every authenticated client retains that access. Restart listeners to change grants.
 
-A monitor can send `{"op":"metrics"}`. The response includes uptime, local commit version, completed request count, errors and total worker microseconds. Counters start at process launch and cover jobs that reached the worker. They exclude connection failures and malformed input. On a follower compare the local version with the writer's to measure lag. A cluster service reports its local cache and a read of a newer version may require a head request to refresh it first.
+A monitor can send `{"op":"metrics"}`. The response includes uptime, local commit version, completed request count, errors and total worker microseconds. Counters start at process launch and cover jobs that reached the worker. They exclude connection failures and malformed input. On a follower compare the local version with the writer's to measure lag. Worker time adds the time spent on concurrent requests and can exceed elapsed time. A cluster service reports its local cache and automatically fetches missing versions before checking branch permissions.
 
 Run `python3 -B tools/test_tls.py target/release/yearwood` to check authentication, access rules, counters and replication.
 
@@ -121,8 +121,20 @@ For a Prometheus node exporter textfile collector, schedule `python3 tools/metri
 
 ## Share disk flushes across writers
 
-The local service collects consecutive `write_once` requests already waiting in its queue. Each group can contain up to 64 distinct branches. A read or a repeated branch ends the group. The service never waits for more clients to join. Cluster writes continue to use their coordinator.
+The local service collects consecutive `write_once` requests already waiting in its queue. Each group can contain up to 64 distinct branches. A different mutation, a metrics request or a repeated branch ends the group. The service never waits for more clients to join. Cluster writes continue to use their coordinator.
 
 Each request retains its own version, digest and retry receipt. Branches see their own parents. A rejected request creates no records. Successful requests share one durable file commit before any success reply. After an uncertain reply, retry using the original request. A group of retries alone requires no disk flush.
 
 Embedded writers can call `Database::write_group`. The outer result reports storage failures. Inner results follow request order. The service exposes `write_groups_total` and `grouped_requests_total` to measure group size. Counts include retries and planning failures.
+
+## Measure reads during writes
+
+Run `python3 -B tools/mixed.py target/release/yearwood`. Four clients read the original version of a row while one client repeatedly overwrites it for five seconds. The test checks every answer and verifies the file after stopping the server.
+
+On one Linux host, three paired runs compared the single worker at `fe47b4a` with the four read workers. Throughput includes client time. The writer also competes for CPU. It completed fewer writes in all three pairs.
+
+| Run | Reads/s before and after | Read p99 in ms before and after | Writes/s before and after |
+| --- | --- | --- | --- |
+| 1 | 3,122 → 40,133 | 2.720 → 0.253 | 767 → 394 |
+| 2 | 880 → 43,694 | 8.239 → 0.217 | 213 → 197 |
+| 3 | 844 → 37,826 | 12.383 → 0.483 | 201 → 193 |

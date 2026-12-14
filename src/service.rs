@@ -1,9 +1,5 @@
-//! A local-only TCP service that speaks newline-delimited JSON.
-//!
-//! One worker thread owns the database and runs requests one at a time.
-//! Connection threads validate each line and wait for the worker's answer,
-//! which it sends only after `dispatch` has returned. See `docs/service.md`.
-
+//! Bounded JSON service. Local readers use committed snapshots while the
+//! writer waits for storage. Cluster operations share a coordinator session.
 mod access;
 mod tls;
 use anyhow::{Context, Result, anyhow, ensure};
@@ -62,21 +58,31 @@ impl Updates {
     }
 }
 
-struct Job {
-    request: Value,
+pub(crate) struct Job {
+    pub request: Value,
     grant: Option<Arc<access::Grant>>,
     answer: SyncSender<Value>,
 }
 impl Job {
-    fn authorize(&self, db: &Database) -> Result<()> {
+    pub fn authorize(&self, db: &Database) -> Result<()> {
         if let Some(g) = &self.grant {
             ensure!(g.allows(db, &self.request), "permission denied");
         }
         Ok(())
     }
-    fn reply(self, result: Result<Value>, stats: &mut Stats) {
-        stats.requests += 1;
-        stats.errors += u64::from(result.is_err());
+    pub fn read(&self, db: &mut Database) -> Result<Value> {
+        self.authorize(db)?;
+        let mut value = crate::dispatch(db, &self.request)?;
+        if let Some(g) = &self.grant {
+            g.restrict(&self.request, &mut value);
+        }
+        Ok(value)
+    }
+    fn reply(self, result: Result<Value>, stats: &Stats) {
+        stats.requests.fetch_add(1, Ordering::Relaxed);
+        stats
+            .errors
+            .fetch_add(usize::from(result.is_err()), Ordering::Relaxed);
         let reply = match result {
             Ok(value) => json!({"ok":value}),
             Err(e) => error(format!("{e:#}")),
@@ -86,9 +92,13 @@ impl Job {
 }
 #[derive(Default)]
 struct Stats {
-    requests: u64,
-    errors: u64,
-    busy_us: u128,
+    requests: AtomicUsize,
+    errors: AtomicUsize,
+    busy_us: AtomicUsize,
+    updates: Updates,
+}
+#[derive(Default)]
+struct Groups {
     write_groups: u64,
     grouped_requests: u64,
 }
@@ -100,7 +110,7 @@ pub fn serve(path: &Path, address: &str) -> Result<()> {
         Database::open(path)?,
         address,
         false,
-        crate::dispatch,
+        |db, job| job.read(db),
         || Ok(()),
     )
 }
@@ -108,7 +118,7 @@ pub(crate) fn serve_with(
     db: Database,
     address: &str,
     cluster: bool,
-    dispatch: impl FnMut(&mut Database, &str) -> Result<Value> + Send + 'static,
+    dispatch: impl FnMut(&mut Database, &Job) -> Result<Value> + Send + 'static,
     start: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let addresses: Vec<_> = address
@@ -126,14 +136,17 @@ pub(crate) fn serve_with(
         "{address} is not a loopback address; the service only listens locally"
     );
     let listener = TcpListener::bind(&addresses[..]).with_context(|| format!("bind {address}"))?;
-    let jobs = start_worker(db, dispatch, !cluster)?;
+    let stats = Arc::new(Stats::default());
+    let reads = (!cluster)
+        .then(|| readers(db.clone(), stats.clone()))
+        .transpose()?;
+    let jobs = start_worker(db, dispatch, !cluster, stats.clone())?;
     start()?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}", listener.local_addr()?)?;
     stdout.flush()?;
     drop(stdout);
 
-    let updates = Arc::new(Updates::default());
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else {
@@ -153,12 +166,20 @@ pub(crate) fn serve_with(
             continue;
         }
         let jobs = jobs.clone();
-        let updates = Arc::clone(&updates);
+        let stats = stats.clone();
+        let reads = reads.clone();
         let config = config.clone();
         let policy = policy.clone();
         thread::spawn(move || {
             let _slot = slot;
-            let _ = connection(stream, &jobs, &updates, config, policy);
+            let _ = connection(
+                stream,
+                &jobs,
+                reads.as_ref(),
+                &stats.updates,
+                config,
+                policy,
+            );
         });
     }
     Ok(())
@@ -169,57 +190,96 @@ fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
         .unwrap_or_else(|panic| Err(anyhow!("database worker panicked: {}", text(&*panic))))
 }
 
+fn readers(db: Database, stats: Arc<Stats>) -> Result<SyncSender<Job>> {
+    let (jobs, queue) = mpsc::sync_channel::<Job>(QUEUE);
+    let queue = Arc::new(Mutex::new(queue));
+    for n in 0..4 {
+        let (mut db, queue, stats) = (db.clone(), queue.clone(), stats.clone());
+        thread::Builder::new()
+            .name(format!("yearwood-read-{n}"))
+            .spawn(move || {
+                loop {
+                    // Release the queue lock before taking a snapshot or executing a query.
+                    let next = queue.lock().unwrap().recv();
+                    let Ok(job) = next else { break };
+                    let begin = Instant::now();
+                    let result = guarded(|| job.read(&mut db));
+                    job.reply(result, &stats);
+                    stats
+                        .busy_us
+                        .fetch_add(begin.elapsed().as_micros() as usize, Ordering::Relaxed);
+                }
+            })?;
+    }
+    Ok(jobs)
+}
+
 fn start_worker(
     mut db: Database,
-    mut dispatch: impl FnMut(&mut Database, &str) -> Result<Value> + Send + 'static,
+    mut dispatch: impl FnMut(&mut Database, &Job) -> Result<Value> + Send + 'static,
     local: bool,
+    stats: Arc<Stats>,
 ) -> Result<SyncSender<Job>> {
     let (jobs, queue) = mpsc::sync_channel::<Job>(QUEUE);
     thread::Builder::new()
         .name("yearwood-database".into())
         .spawn(move || {
             let started = Instant::now();
-            let mut stats = Stats::default();
+            let mut groups = Groups::default();
             let mut pending = None;
             while let Some(job) = pending.take().or_else(|| queue.recv().ok()) {
                 let begin = Instant::now();
                 if local && job.request["op"] == "write_once" {
-                    pending = write_ready(&mut db, job, &queue, &mut stats);
+                    pending = write_ready(&mut db, job, &queue, &stats, &mut groups);
                 } else {
                     let result = guarded(|| {
-                        job.authorize(&db)?;
                         if job.request["op"] == "metrics" {
+                            job.authorize(&db)?;
                             return Ok(json!({
                                 "uptime_seconds":started.elapsed().as_secs(),
-                                "requests_total":stats.requests,
-                                "errors_total":stats.errors,
-                                "worker_microseconds_total":stats.busy_us,
-                                "write_groups_total":stats.write_groups,
-                                "grouped_requests_total":stats.grouped_requests,
+                                "requests_total":stats.requests.load(Ordering::Relaxed),
+                                "errors_total":stats.errors.load(Ordering::Relaxed),
+                                "worker_microseconds_total":stats.busy_us.load(Ordering::Relaxed),
+                                "write_groups_total":groups.write_groups,
+                                "grouped_requests_total":groups.grouped_requests,
                                 "local_version":db.cursor()?.0
                             }));
                         }
-                        let mut value = dispatch(&mut db, &job.request.to_string())?;
-                        if let Some(g) = &job.grant {
-                            g.restrict(&job.request, &mut value);
-                        }
-                        Ok(value)
+                        dispatch(&mut db, &job)
                     });
-                    job.reply(result, &mut stats);
+                    if result.is_ok()
+                        && matches!(
+                            job.request["op"].as_str(),
+                            Some(
+                                "write"
+                                    | "write_once"
+                                    | "fork"
+                                    | "replay"
+                                    | "start_replay"
+                                    | "resume_replay"
+                            )
+                        )
+                    {
+                        stats.updates.notify();
+                    }
+                    job.reply(result, &stats);
                 }
-                stats.busy_us += begin.elapsed().as_micros();
+                stats
+                    .busy_us
+                    .fetch_add(begin.elapsed().as_micros() as usize, Ordering::Relaxed);
             }
         })?;
     Ok(jobs)
 }
 
-// Drain only ready requests. Never wait for more work or cross a read,
+// Drain only ready requests. Never wait for more work or cross a barrier,
 // a same-branch dependency, or a coordinator operation.
 fn write_ready(
     db: &mut Database,
     first: Job,
     queue: &mpsc::Receiver<Job>,
-    stats: &mut Stats,
+    stats: &Stats,
+    groups: &mut Groups,
 ) -> Option<Job> {
     let mut pending = Some(first);
     let mut jobs = Vec::new();
@@ -250,10 +310,13 @@ fn write_ready(
         }
     }
     if !writes.is_empty() {
-        stats.write_groups += 1;
-        stats.grouped_requests += writes.len() as u64;
+        groups.write_groups += 1;
+        groups.grouped_requests += writes.len() as u64;
         match guarded(|| db.write_group(&writes)) {
             Ok(replies) => {
+                if replies.iter().any(Result::is_ok) {
+                    stats.updates.notify();
+                }
                 for (job, result) in jobs.into_iter().zip(replies) {
                     job.reply(result.map(|cursor| json!(cursor)), stats);
                 }
@@ -271,6 +334,7 @@ fn write_ready(
 fn connection(
     stream: TcpStream,
     jobs: &SyncSender<Job>,
+    reads: Option<&SyncSender<Job>>,
     updates: &Updates,
     config: Option<Arc<rustls::ServerConfig>>,
     policy: Option<access::Policy>,
@@ -292,7 +356,7 @@ fn connection(
         } else if line.trim_ascii().is_empty() {
             continue;
         } else {
-            answer(&line, jobs, updates, grant.clone())
+            answer(&line, jobs, reads, updates, grant.clone())
         };
         send(reader.get_mut(), &reply)?;
     }
@@ -301,6 +365,7 @@ fn connection(
 fn answer(
     line: &[u8],
     jobs: &SyncSender<Job>,
+    reads: Option<&SyncSender<Job>>,
     updates: &Updates,
     grant: Option<Arc<access::Grant>>,
 ) -> Value {
@@ -312,6 +377,16 @@ fn answer(
         Err(e) => return error(format!("invalid JSON: {e}")),
     };
     let op = request.get("op").and_then(Value::as_str);
+    let jobs = match (reads, op) {
+        (
+            Some(reader),
+            Some(
+                "impact" | "diff" | "schema" | "get" | "range" | "select" | "confirmed" | "cursor"
+                | "changes" | "head" | "at" | "view" | "receipt",
+            ),
+        ) => reader,
+        _ => jobs,
+    };
     let before = if op == Some("changes") {
         updates.generation.lock().ok().map(|g| *g)
     } else {
@@ -323,13 +398,6 @@ fn answer(
         && updates.wait(generation)
     {
         return dispatch_job(&request, jobs, grant);
-    }
-    if matches!(
-        op,
-        Some("write" | "write_once" | "fork" | "replay" | "start_replay" | "resume_replay")
-    ) && reply.get("ok").is_some()
-    {
-        updates.notify();
     }
     reply
 }
@@ -403,24 +471,30 @@ pub fn follow(path: &Path, address: &str, source: SocketAddr) -> Result<()> {
     let local = Database::open(path)?;
     local.replica_cursor()?;
     // Only start pulling after the listener binds and the database opens.
-    serve_with(local.clone(), address, false, crate::dispatch, move || {
-        thread::Builder::new()
-            .name("yearwood-follower".into())
-            .spawn(move || {
-                loop {
-                    let result = catch_unwind(AssertUnwindSafe(|| {
-                        follow_connection(local.clone(), source)
-                    }));
-                    match result {
-                        Ok(Err(e)) => eprintln!("replication paused: {e:#}"),
-                        Err(_) => eprintln!("replication worker panicked"),
-                        Ok(Ok(())) => {}
+    serve_with(
+        local.clone(),
+        address,
+        false,
+        |db, job| job.read(db),
+        move || {
+            thread::Builder::new()
+                .name("yearwood-follower".into())
+                .spawn(move || {
+                    loop {
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            follow_connection(local.clone(), source)
+                        }));
+                        match result {
+                            Ok(Err(e)) => eprintln!("replication paused: {e:#}"),
+                            Err(_) => eprintln!("replication worker panicked"),
+                            Ok(Ok(())) => {}
+                        }
+                        thread::sleep(Duration::from_secs(1));
                     }
-                    thread::sleep(Duration::from_secs(1));
-                }
-            })?;
-        Ok(())
-    })
+                })?;
+            Ok(())
+        },
+    )
 }
 
 struct Peer(BufReader<Box<dyn tls::Wire>>);
@@ -508,11 +582,19 @@ pub fn commit([writer, a, b]: [SocketAddr; 3], request: WriteRequest) -> Result<
     let check = json!({"op":"confirmed","cursor":cursor});
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut status = [String::new(), String::new()];
+    let mut peers = [None, None];
     let mut delay = Duration::from_millis(2);
     loop {
         for (i, reader) in [a, b].into_iter().enumerate() {
-            let reply = Peer::connect(reader, Duration::from_millis(150))
-                .and_then(|mut peer| peer.call::<bool>(&check, 4096));
+            let reply = (|| -> Result<bool> {
+                let mut peer = match peers[i].take() {
+                    Some(peer) => peer,
+                    None => Peer::connect(reader, Duration::from_millis(150))?,
+                };
+                let confirmed = peer.call(&check, 4096)?;
+                peers[i] = Some(peer);
+                Ok(confirmed)
+            })();
             status[i] = match reply {
                 Ok(true) => return Ok(json!({"cursor":cursor, "confirmed_by":reader})),
                 Ok(false) => "behind".into(),

@@ -8,7 +8,7 @@ use std::{
 };
 use yearwood::relational::{Command, Database, Version};
 
-/// Only allow mutations on the branch that this session owns. Re-encode
+/// Only allow mutations on the branch that this session owns. Use
 /// parsed JSON so authorization and execution see exactly the same fields.
 fn request(db: &mut Database, branch: &mut Version, from: Version, line: &[u8]) -> Result<Value> {
     let mut op: Value = serde_json::from_slice(line)?;
@@ -19,7 +19,7 @@ fn request(db: &mut Database, branch: &mut Version, from: Version, line: &[u8]) 
                 "outside session base"
             );
             op["from"] = json!(from);
-            let result = crate::dispatch(db, &op.to_string())?;
+            let result = crate::dispatch(db, &op)?;
             *branch = result["branch"].as_i64().context("missing replay branch")?;
             return Ok(result);
         }
@@ -35,7 +35,7 @@ fn request(db: &mut Database, branch: &mut Version, from: Version, line: &[u8]) 
         ) => {}
         _ => anyhow::bail!("operation unavailable in agent mode"),
     }
-    crate::dispatch(db, &op.to_string())
+    crate::dispatch(db, &op)
 }
 
 pub fn agent(path: &Path, from: Version) -> Result<()> {

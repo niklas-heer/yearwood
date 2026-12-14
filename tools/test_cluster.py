@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
 import http.client
 import json
 import os
@@ -432,6 +433,25 @@ def check_gateways(work, exe, group):
         assert subprocess.check_output([exe, "run", copy, '{"op":"head","branch":3}']).strip() == b"3"
         with serve(exe, server, *args, a, local) as restarted:
             assert request(restarted, {"op": "head", "branch": 3}) == 3
+        # Authorize against the requested version, even when it first
+        # arrives on another gateway. A later fork is outside this grant.
+        acl = service / "access.json"
+        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert((service / "agent.crt").read_text())).hexdigest()
+        acl.write_text(json.dumps({fingerprint: {"branches": [0], "read": ["sales"]}}))
+        with serve(exe, {**server, "YEARWOOD_ACL": str(acl)}, *args, a, local) as limited:
+            schema = {"columns": {"n": "integer"}}
+            create = {"op": "create_table", "table": "sales", "schema": schema}
+            assert request(second, {**write, "id": 6, "expected": 2, "commands": [create]})[0] == 5
+            historical = {"op": "schema", "table": "sales", "version": 5}
+            assert request(limited, historical)["columns"] == schema["columns"]
+            assert request(second, {"op": "fork", "from": 5, "id": 2}) == 6
+            assert b"permission denied" in request(limited, {**historical, "version": 6}, fail=True)
+            group.stop(0)
+            group.stop(1)
+            assert request(limited, historical)["columns"] == schema["columns"]
+            group.start(0)
+            group.start(1)
+            group.ready()
     print("mutual TLS, scope refusal, endpoint loss, confirmed retry, online backup and restart passed", flush=True)
 
 

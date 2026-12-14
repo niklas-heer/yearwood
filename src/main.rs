@@ -15,7 +15,10 @@ mod service;
 #[cfg(feature = "disk")]
 mod workbench;
 #[cfg(feature = "disk")]
-fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serde_json::Value> {
+fn dispatch(
+    db: &mut yearwood::relational::Database,
+    input: &serde_json::Value,
+) -> Result<serde_json::Value> {
     use serde_json::to_value;
     use yearwood::relational::{Command, Version};
     #[derive(serde::Deserialize)]
@@ -95,7 +98,8 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
             source: String,
         },
     }
-    Ok(match serde_json::from_str(input)? {
+    let operation = <Operation as serde::Deserialize>::deserialize(input)?;
+    Ok(match operation {
         Operation::StartReplay {
             from,
             tip,
@@ -300,7 +304,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "disk")]
         [cmd, path, input] if cmd == "run" => {
             let mut db = yearwood::relational::Database::open(Path::new(path))?;
-            println!("{}", dispatch(&mut db, input)?);
+            println!("{}", dispatch(&mut db, &serde_json::from_str(input)?)?);
             Ok(())
         }
         #[cfg(feature = "disk")]

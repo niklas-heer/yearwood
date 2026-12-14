@@ -58,8 +58,14 @@ impl Grant {
                     && (q["join"].is_null() || Self::contains(&self.read, &q["join"]["table"]))
                     && q["version"]
                         .as_i64()
-                        .and_then(|v| db.at(v).ok())
-                        .is_some_and(|r| self.branches.contains(&r.branch))
+                        .and_then(|v| {
+                            if v == 0 {
+                                Some(0)
+                            } else {
+                                db.at(v).ok().map(|r| r.branch)
+                            }
+                        })
+                        .is_some_and(|b| self.branches.contains(&b))
             }
             Some("write_once") => {
                 branch

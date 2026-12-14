@@ -197,7 +197,7 @@ fn execute(db: &mut Database, transport: &mut Transport, mut request: Value) -> 
         );
         let remote = transport.head()?;
         transport.catch_up(db, remote)?;
-        return crate::dispatch(db, &request.to_string());
+        return crate::dispatch(db, &request);
     }
     request
         .as_object_mut()
@@ -260,9 +260,29 @@ pub fn serve(config: String, shard: String, path: &Path, address: &str) -> Resul
         db,
         address,
         true,
-        move |db, line| {
-            let request: Value = serde_json::from_str(line)?;
+        move |db, job| {
+            let request = &job.request;
             let op = request["op"].as_str().context("missing operation")?;
+            // This cache was verified against the configured scope at startup.
+            // Immutable reads only need the coordinator for missing history.
+            let historical = match op {
+                "get" | "schema" | "select" | "range" | "at" | "receipt" | "view" => {
+                    request["version"].as_i64()
+                }
+                "impact" => request["checkpoint"].as_i64(),
+                "diff" => request["left"]
+                    .as_i64()
+                    .zip(request["right"].as_i64())
+                    .map(|(a, b)| a.max(b)),
+                _ => None,
+            };
+            if let Some(version) = historical {
+                if version <= db.replica_cursor()?.0 {
+                    return job.read(db);
+                }
+            } else {
+                job.authorize(db)?;
+            }
             match op {
                 "identity" => return Ok(json!(scope)),
                 "seed" | "placement" => bail!("operator operation"),
@@ -276,12 +296,17 @@ pub fn serve(config: String, shard: String, path: &Path, address: &str) -> Resul
                     active
                 }
             };
-            let reply = if op == "changes" {
+            let reply = if historical.is_some() {
+                let remote = transport.head()?;
+                transport.catch_up(db, remote)?;
+                session = Some(transport);
+                return job.read(db);
+            } else if op == "changes" {
                 let remote = transport.head()?;
                 transport.catch_up(db, remote)?;
                 json!(db.replica_commit(serde_json::from_value(request["after"].clone())?)?)
             } else {
-                execute(db, &mut transport, request)?
+                execute(db, &mut transport, request.clone())?
             };
             session = Some(transport);
             Ok(reply)
