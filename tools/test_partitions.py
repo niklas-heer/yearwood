@@ -190,9 +190,20 @@ def repartition_test(call, config):
     assert call({"op": "pin", "id": 2}) == pin
     assert call({**scan, "at": 2}, cache="after-cut")["rows"]["b"]["qty"] == 1
     assert call(scan)["rows"]["a"]["qty"] == 5
+    image = call({"op": "checkpoint"})
+    assert image[0]["cursor"][0] == 13
     call(write(6, 13))
     assert call(scan, cache="new-write")["rows"]["b"]["qty"] == 6
-    print("Key redistribution, bounded resume, cutover race, pinned reads and live writes passed")
+    key = transport.key("checkpoint/0")
+    manifest = transport.router.read(key)
+    damaged = {**manifest, "sha256": "0" * 64}
+    from cluster import check, entry
+
+    assert transport.cas([check(key, manifest)], [entry(key, damaged)])
+    call(scan, cache="corrupt-image", fail=True)
+    assert transport.cas([check(key, damaged)], [entry(key, manifest)])
+    assert call(scan, cache="corrupt-image")["rows"]["a"]["qty"] == 6
+    print("Key redistribution, cutover race, verified checkpoints and suffix recovery passed")
 
 
 def replay_test(call):

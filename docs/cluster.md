@@ -51,6 +51,24 @@ yearwood cluster config.json east east.db '{"op":"write_once","branch":0,"expect
 
 Successful writes return a [retry receipt](coordination.md). If a response goes missing, retry the same request unchanged on any synchronized client. Reads accept `head`, `at`, `receipt`, `view`, `schema`, `get`, `select` and `diff`. Use `run` on a closed local replica for offline reads. It may lag.
 
+## Start a replica from a checkpoint
+
+A checkpoint saves a verified copy of a replica with indexes already built. Use a dedicated replica that no service has open. Run the first command on a caught-up client and the second on a new client with an unused path.
+
+```sh
+yearwood cluster config.json east east.db '{"op":"checkpoint"}'
+yearwood cluster config.json east new.db '{"op":"bootstrap"}'
+yearwood verify new.db
+```
+
+The first command catches up the replica, copies the closed file and verifies the copy. It compresses the file in 512 KiB chunks, reads each chunk back and publishes the manifest if the shard tip still matches. Retry if a writer advanced the tip during verification.
+
+The new client checks every chunk and the full file digest, opens the indexes and checks the recorded cursor. It then applies only later commits. The reply reports the starting checkpoint and final cursor. Without a checkpoint it starts at version zero. A damaged checkpoint stops the download. Publish a new checkpoint from a verified replica or create a blank replica with `yearwood replica` to fetch the log directly.
+
+For partitioned tables, run `yearwood partition config.json demo cache '{"op":"checkpoint"}'`. New cache directories automatically use the latest checkpoint of each partition. Every read still checks the requested snapshot. One failed checkpoint can leave earlier partitions with newer images.
+
+Checkpoints require trusted operators and compatible native database formats. They transfer the complete indexed file and consume space in the coordinator's etcd group. Old chunks remain there. Check quotas before uploading. Keep [portable backups](#recover-a-coordinated-history) for recovery.
+
 ## Ordering and limits
 
 The client reads the shard tip and storage placement together, catches up its replica and checks the requested branch head before planning. It sends an [etcd transaction](https://etcd.io/docs/v3.6/learning/api/#transaction) that checks the previous tip, placement and absence of a successor. The transaction publishes the commit or its verified address together with the new tip. A lost comparison causes a refresh. The local file stays unchanged until the client learns of a committed decision. Independent clients can recover the same prefix without rerunning Morrow.
@@ -104,7 +122,7 @@ Repeat the command until `ready` is true. Each invocation moves up to `limit` co
 
 Choose 1 to 32 [storage buckets](partitions.md#spread-existing-rows-across-groups). Table puts, deletes and Morrow results follow the row key. Other records, including vector calculations, use bucket zero. Each target group uses its configured object store or holds fragments in etcd. Allow 768 KiB per inline fragment and 64 MiB per assembled commit. For large histories, configure object storage on every target before starting. Keep the bucket assigned to each group stable. The operator command checks group identity. It cannot guarantee that future writes will fit.
 
-A fresh replica still reads the entire history. Check it with `yearwood verify` and compare its cursor with the source before retiring a group. Keep the original coordinator running. Use [coordinated backup and restore](#recover-a-coordinated-history) to move the coordinator to a different namespace. The `cluster-serve` endpoint refuses placement changes.
+Use a [checkpoint](#start-a-replica-from-a-checkpoint) to skip replaying earlier commits on a fresh replica. Check it with `yearwood verify` and compare its cursor with the source before retiring a group. Keep the original coordinator running. Use [coordinated backup and restore](#recover-a-coordinated-history) to move the coordinator to a different namespace. The `cluster-serve` endpoint refuses placement changes.
 
 ## Keep large commits in object storage
 

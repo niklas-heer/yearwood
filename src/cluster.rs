@@ -225,12 +225,25 @@ fn execute(db: &mut Database, transport: &mut Transport, mut request: Value) -> 
 }
 
 pub fn run(config: &str, shard: &str, path: &Path, input: &str) -> Result<()> {
-    let mut db = Database::open(path)?;
+    let request: Value = serde_json::from_str(input)?;
     let mut transport = Transport::connect(config, shard)?;
-    println!(
-        "{}",
-        execute(&mut db, &mut transport, serde_json::from_str(input)?)?
-    );
+    if request["op"] == "bootstrap" {
+        let target = transport.head()?.context("empty shard")?;
+        let start = transport.bootstrap(0, path, target)?;
+        let tip = transport.catch_up(&mut Database::open(path)?, Some(target))?;
+        println!("{}", json!({"checkpoint":start,"cursor":tip}));
+        return Ok(());
+    }
+    let mut db = Database::open(path)?;
+    let result = if request["op"] == "checkpoint" {
+        let remote = transport.head()?;
+        let cursor = transport.catch_up(&mut db, remote)?;
+        drop(db);
+        transport.save_image(0, path, cursor)?
+    } else {
+        execute(&mut db, &mut transport, request)?
+    };
+    println!("{}", result);
     Ok(())
 }
 
@@ -321,6 +334,7 @@ pub fn serve(config: String, shard: String, path: &Path, address: &str) -> Resul
     )
 }
 
+mod image;
 mod partition;
 mod recovery;
 pub use partition::partition;

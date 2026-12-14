@@ -12,8 +12,10 @@ fn catch_up(
     count: usize,
 ) -> Result<Database> {
     let file = cache.join(format!("{part}.db"));
+    let target = serde_json::from_value::<Option<Cursor>>(base["tip"].clone())?
+        .unwrap_or(Database::genesis_cursor());
     if !file.try_exists()? {
-        Database::create_replica(&file)?;
+        t.bootstrap(part, &file, target)?;
     }
     let mut db = Database::open_with(
         &file,
@@ -22,8 +24,6 @@ fn catch_up(
             ..DatabaseOptions::default()
         },
     )?;
-    let target = serde_json::from_value::<Option<Cursor>>(base["tip"].clone())?
-        .unwrap_or(Database::genesis_cursor());
     let mut cursor = db.replica_cursor()?;
     while cursor.0 < target.0 {
         let commit: Commit =
@@ -315,6 +315,19 @@ pub fn partition(config: &str, name: &str, cache: &Path, input: &str) -> Result<
         branch,
     };
     let parts = match op {
+        "checkpoint" => {
+            let mut images = vec![];
+            for i in 0..n {
+                let cursor = plan.db(i)?.replica_cursor()?;
+                if cursor.0 > 0 {
+                    images.push(
+                        plan.t
+                            .save_image(i, &cache.join(format!("{i}.db")), cursor)?,
+                    );
+                }
+            }
+            return Ok(json!(images));
+        }
         "get" => {
             let key = q["key"].as_str().context("missing key")?;
             let i = Database::partition_for(key, n)?;

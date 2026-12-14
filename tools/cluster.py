@@ -8,6 +8,7 @@ import re
 import secrets
 import ssl
 import sys
+import zlib
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -779,6 +780,78 @@ class Recovery:
         raise ValueError("invalid recovery operation")
 
 
+class ReplicaImage:
+    """Optional prebuilt replica. Only the directory can publish a verified prefix."""
+
+    CHUNK = 512 * 1024
+
+    def __init__(self, scope, part):
+        if isinstance(scope, Partitions):
+            self.owner = scope.router
+            self.tip = scope.key(f"part/{part}")
+            self.partitioned = True
+        else:
+            self.owner = scope
+            self.tip = scope.tip
+            self.partitioned = False
+        self.key = scope.key(f"checkpoint/{part}")
+        self.scope = scope
+
+    def save(self, path, cursor):
+        parts = []
+        image = hashlib.sha256()
+        size = 0
+        with path.open("rb") as source:
+            while raw := source.read(self.CHUNK):
+                size += len(raw)
+                image.update(raw)
+                compressed = zlib.compress(raw, 1)
+                digest = hashlib.sha256(compressed).hexdigest()
+                key = self.scope.key("pages/" + digest)
+                data = encode(compressed)
+                self.owner.request("txn", {"compare": [check(key)], "success": [entry(key, data)]})
+                if self.owner.read(key) != data:
+                    raise ValueError("damaged checkpoint chunk")
+                parts.append(digest)
+        current = self.owner.read(self.tip)
+        if (current["tip"] if self.partitioned else current) != cursor:
+            raise ValueError("head changed, retry checkpoint")
+        manifest = {"cursor": cursor, "size": size, "chunks": parts, "sha256": image.hexdigest()}
+        if len(canonical(manifest)) > 768 * 1024:
+            raise ValueError("checkpoint manifest too large")
+        result = self.owner.request(
+            "txn", {"compare": [check(self.tip, current)], "success": [entry(self.key, manifest)]}
+        )
+        if not result.get("succeeded"):
+            raise ValueError("concurrent change, retry checkpoint")
+        return {"cursor": cursor, "bytes": size, "chunks": len(parts)}
+
+    def load(self, path):
+        manifest = self.owner.read(self.key)
+        if not manifest:
+            return None
+        image = hashlib.sha256()
+        remaining = manifest["size"]
+        with path.open("xb") as out:
+            for digest in manifest["chunks"]:
+                data = self.owner.read(self.scope.key("pages/" + digest))
+                if not data:
+                    raise ValueError("missing checkpoint chunk")
+                compressed = base64.b64decode(data, validate=True)
+                if hashlib.sha256(compressed).hexdigest() != digest:
+                    raise ValueError("damaged checkpoint chunk")
+                block = zlib.decompressobj()
+                raw = block.decompress(compressed, self.CHUNK + 1)
+                if not block.eof or block.unused_data or len(raw) != min(remaining, self.CHUNK):
+                    raise ValueError("invalid checkpoint size")
+                image.update(raw)
+                out.write(raw)
+                remaining -= len(raw)
+        if remaining or image.hexdigest() != manifest["sha256"]:
+            raise ValueError("incomplete or damaged checkpoint")
+        return manifest["cursor"]
+
+
 def main():
     shard = None
     for line in sys.stdin:
@@ -790,7 +863,13 @@ def main():
                 bind_generation(shard)
             if op in ("capture", "recover"):
                 shard = Recovery(shard)
-        print(json.dumps(shard.call(message), separators=(",", ":")), flush=True)
+        if message["op"] in ("save_image", "load_image"):
+            image = ReplicaImage(shard, message["part"])
+            path = Path(message["path"])
+            result = image.save(path, message["cursor"]) if message["op"] == "save_image" else image.load(path)
+        else:
+            result = shard.call(message)
+        print(json.dumps(result, separators=(",", ":")), flush=True)
 
 
 if __name__ == "__main__":

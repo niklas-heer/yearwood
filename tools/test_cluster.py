@@ -339,13 +339,17 @@ def test(work, exe, east, west, objects):
     initial = call(a, split)
     assert not initial["ready"] and initial["through"] == 1
     assert {g["group"] for g in initial["home"]["buckets"]} == {"east", "west"}
+    image = call(a, {"op": "checkpoint"})
+    assert image["cursor"][0] == initial["end"]
     later = call(a, {"op": "fork", "id": 9999, "from": 1})
     assert later > initial["end"]
     final = call(b, {**split, "limit": 1024})
     assert final["ready"] and final["end"] == initial["end"]
     assert call(b, split)["copied"] == 0
     rebuilt = work / "rebuilt"
-    subprocess.run([exe, "replica", rebuilt], check=True)
+    started = call(rebuilt, {"op": "bootstrap"})
+    assert started["checkpoint"] == image["cursor"] and started["cursor"][0] == later
+    call(rebuilt, {"op": "bootstrap"}, fail=True)
     assert call(rebuilt, {"op": "fork", "id": 9999, "from": 1}) == later
     assert call(rebuilt, batch(winner, 1)) == cursor
     assert call(rebuilt, {"op": "cursor"}) == call(a, {"op": "cursor"})
