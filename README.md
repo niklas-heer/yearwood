@@ -10,7 +10,21 @@ The [relational workload](docs/relational.md) links shows, buyers and bookings. 
 
 ## Install 0.2.0
 
-Download a Linux x86-64 archive and `SHA256SUMS` from [Yearwood 0.2.0](https://github.com/niklas-heer/yearwood/releases/tag/v0.2.0). Choose the GNU build for glibc or the static musl build. Run `sha256sum --check --ignore-missing SHA256SUMS` in the download directory. Check that the archive reports `OK`. Extract it and run `./yearwood --version` from the extracted directory.
+On macOS 15 or later, install the native Apple silicon or Intel build from the [Homebrew tap](https://github.com/niklas-heer/homebrew-tap#yearwood). Homebrew also supports Linux x86-64 and ARM64. The ARM64 build needs glibc 2.39 or later.
+
+```sh
+brew install niklas-heer/tap/yearwood
+```
+
+On Arch Linux x86-64, [set up the signed nheer repository](https://github.com/niklas-heer/arch-repo#quick-start) once. Install Yearwood with pacman.
+
+```sh
+sudo pacman -Syu nheer/yearwood
+```
+
+Run `yearwood --version` to check the installation. Use `yearwood` in place of `./yearwood` in the examples below.
+
+For a manual install, download your archive and `SHA256SUMS` from [Yearwood 0.2.0](https://github.com/niklas-heer/yearwood/releases/tag/v0.2.0). Mac archives have ad hoc signatures and no Apple notarization. The GNU builds need glibc 2.39 or later. Linux x86-64 also has a static musl build. Run `shasum -a 256` on macOS or `sha256sum` on Linux with the archive filename. Compare the result with the matching entry in `SHA256SUMS`. Extract the archive and run `./yearwood --version` from its directory.
 
 Upgrading from 0.1.0? Keep the original file and [test an export and restore](docs/migration.md) before upgrading. Upgrade every reader and writer before using new commands. Version 0.1.0 cannot read the new ordered index format, schema changes, maps or transaction checks.
 
