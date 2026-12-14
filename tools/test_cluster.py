@@ -5,6 +5,8 @@ import concurrent.futures
 import contextlib
 import http.client
 import json
+import os
+import shutil
 import socket
 import ssl
 import subprocess
@@ -65,6 +67,26 @@ def certificates(path):
                 "-out",
                 f"{name}.crt",
             )
+
+
+def identity(path, name):
+    directory = path / name
+    directory.mkdir()
+    for src, dest in [("ca.crt", "ca.crt"), (f"{name}.crt", "identity.crt"), (f"{name}.key", "identity.key")]:
+        shutil.copy(path / src, directory / dest)
+    return {**os.environ, "YEARWOOD_TLS_DIR": str(directory)}
+
+
+@contextlib.contextmanager
+def serve(exe, env, *args):
+    with subprocess.Popen([exe, *args], env=env, stdout=subprocess.PIPE, text=True) as process:
+        try:
+            address = process.stdout.readline().strip()
+            if not address:
+                raise RuntimeError("no listening address")
+            yield address
+        finally:
+            process.kill()
 
 
 def ports(count):
@@ -319,11 +341,78 @@ def test(work, exe, east, west, objects):
     config.write_text(json.dumps(routing))
     assert "placement conflicts" in call(two, head, "@two", fail=True)
     print("stable tenant placement, isolation and cluster replacement refusal passed", flush=True)
+    check_gateways(work, exe, east)
     if objects:
         check_objects(work, exe, east, call)
     for path in (a, b, c, d, one, two, three):
         subprocess.run([exe, "verify", path], check=True)
     print("recovery, independent histories and full verification passed")
+
+
+def check_gateways(work, exe, group):
+    service = work / "service"
+    service.mkdir()
+    certificates(service)
+    server = identity(service, "node")
+    client = identity(service, "agent")
+    config = service / "config.json"
+    config.write_text(json.dumps({"shards": {"edge": group.config()}}))
+    a, b = [service / name for name in ("a", "b")]
+    for path in (a, b):
+        subprocess.run([exe, "replica", path], check=True)
+    args = ["cluster-serve", config, "edge"]
+    scope = f"{group.cluster_id}/edge"
+    local = "127.0.0.1:0"
+    plain = subprocess.run(
+        [exe, *args, a, local],
+        env={k: v for k, v in os.environ.items() if k != "YEARWOOD_TLS_DIR"},
+        timeout=5,
+        capture_output=True,
+        check=False,
+    )
+    assert plain.returncode and not plain.stdout
+
+    def request(endpoints, body, expected=scope, fail=False):
+        result = subprocess.run(
+            [exe, "cluster-call", expected, endpoints, json.dumps(body)],
+            env=client,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        if fail:
+            assert result.returncode and not result.stdout
+            return result.stderr
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    write = {
+        "op": "write_once",
+        "branch": 0,
+        "expected": 0,
+        "id": 5,
+        "commands": [{"op": "buyer", "id": 9, "name": "Ada"}],
+    }
+    with serve(exe, server, *args, b, local) as second:
+        with serve(exe, server, *args, a, local) as first:
+            endpoints = first + "," + second
+            assert b"expected cluster scope" in request(endpoints, write, scope + "x", True)
+            assert request(first, {"op": "head", "branch": 0}) == 0
+            assert b"operator operation" in request(first, {"op": "seed"}, fail=True)
+            receipt = request(first, write)
+            assert receipt[0] == 2
+        # The first endpoint is now dead. The other replica must catch up
+        # before acknowledging the original ID or accepting a new edit.
+        assert request(endpoints, write) == receipt
+        assert request(endpoints, {"op": "fork", "from": 2, "id": 1}) == 3
+        archive = service / "backup"
+        subprocess.run([exe, "snapshot", second, archive], env=client, check=True, stdout=subprocess.PIPE)
+        copy = service / "copy"
+        subprocess.run([exe, "restore", archive, copy], check=True)
+        assert subprocess.check_output([exe, "run", copy, '{"op":"head","branch":3}']).strip() == b"3"
+        with serve(exe, server, *args, a, local) as restarted:
+            assert request(restarted, {"op": "head", "branch": 3}) == 3
+    print("mutual TLS, scope refusal, endpoint loss, confirmed retry, online backup and restart passed", flush=True)
 
 
 def check_objects(work, exe, group, call):

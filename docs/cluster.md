@@ -110,3 +110,34 @@ uv run --no-project --with boto3==1.44.23 --with 'moto[server]==5.2.7' \
 ```
 
 The test seeds a commit larger than the inline limit, corrupts it, removes it and restores it. It checks that a new replica stays empty until repair. A second client then compares 51,200 recalculated charges.
+
+## Serve a shard to application clients
+
+Run two Yearwood services on separate replica files. Only the services need the cluster configuration and etcd keys. Give each service and client its own [TLS identity](service.md#authenticate-connections). Both `cluster-serve` and `cluster-call` require mutual TLS. Use a dedicated certificate authority for the applications that can read and write this history. Anyone holding a trusted client certificate can submit changes and read all versions through this service.
+
+```sh
+yearwood replica primary.db
+yearwood replica fallback.db
+YEARWOOD_TLS_DIR=./node-a yearwood cluster-serve config.json east primary.db 127.0.0.1:7400
+```
+
+In a second terminal, start the other endpoint.
+
+```sh
+YEARWOOD_TLS_DIR=./node-b yearwood cluster-serve config.json east fallback.db 127.0.0.1:7401
+```
+
+In a third terminal, use the actual decimal cluster ID and shard name. For an assigned tenant, use its placement cluster ID followed by `/@shop7`.
+
+```sh
+export YEARWOOD_TLS_DIR=./client
+scope=123456789/east
+addresses=127.0.0.1:7400,127.0.0.1:7401
+yearwood cluster-call "$scope" "$addresses" '{"op":"head","branch":0}'
+```
+
+The client checks the scope on each authenticated connection before sending the request. It tries up to eight numeric addresses in order. If no endpoint confirms a mutation, keep the same ID and payload for the retry. A timed-out replay may already have advanced a page. Resume from its latest checkpoint.
+
+The service catches up before announcing its address. Each operation checks the shard again. An unavailable majority prevents current reads and writes. You can still run an offline read on a closed local replica. It may lag.
+
+The service accepts the [JSON line protocol](service.md#protocol) with cluster operations. Run `seed` and `placement` directly as the operator. Run [online backup](s3.md#back-up-a-running-writer) from a local client with its own certificate. For a remote service, bind an explicit interface and use the matching IP address in the certificate. Keep the listener on a trusted network. Automated tests use loopback.

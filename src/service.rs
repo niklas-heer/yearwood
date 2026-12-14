@@ -66,20 +66,36 @@ type Job = (String, SyncSender<Value>);
 /// Serve the database at `path` on a loopback `address` until the process ends.
 /// Prints the bound address on stdout once the database has opened.
 pub fn serve(path: &Path, address: &str) -> Result<()> {
-    serve_with(Database::open(path)?, address, || Ok(()))
+    serve_with(
+        Database::open(path)?,
+        address,
+        false,
+        crate::dispatch,
+        || Ok(()),
+    )
 }
-fn serve_with(db: Database, address: &str, start: impl FnOnce() -> Result<()>) -> Result<()> {
+pub(crate) fn serve_with(
+    db: Database,
+    address: &str,
+    cluster: bool,
+    dispatch: impl FnMut(&mut Database, &str) -> Result<Value> + Send + 'static,
+    start: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let addresses: Vec<_> = address
         .to_socket_addrs()
         .with_context(|| format!("resolve {address}"))?
         .collect();
+    let config = tls::server()?;
     ensure!(
-        !addresses.is_empty() && addresses.iter().all(|a| a.ip().is_loopback()),
+        !cluster || config.is_some(),
+        "cluster service requires YEARWOOD_TLS_DIR"
+    );
+    ensure!(
+        !addresses.is_empty() && (cluster || addresses.iter().all(|a| a.ip().is_loopback())),
         "{address} is not a loopback address; the service only listens locally"
     );
     let listener = TcpListener::bind(&addresses[..]).with_context(|| format!("bind {address}"))?;
-    let config = tls::server()?;
-    let jobs = start_worker(db)?;
+    let jobs = start_worker(db, dispatch)?;
     start()?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}", listener.local_addr()?)?;
@@ -116,13 +132,16 @@ fn serve_with(db: Database, address: &str, start: impl FnOnce() -> Result<()>) -
     Ok(())
 }
 
-fn start_worker(mut db: Database) -> Result<SyncSender<Job>> {
+fn start_worker(
+    mut db: Database,
+    mut dispatch: impl FnMut(&mut Database, &str) -> Result<Value> + Send + 'static,
+) -> Result<SyncSender<Job>> {
     let (jobs, queue) = mpsc::sync_channel::<Job>(QUEUE);
     thread::Builder::new()
         .name("yearwood-database".into())
         .spawn(move || {
             for (line, answer) in queue {
-                let result = catch_unwind(AssertUnwindSafe(|| crate::dispatch(&mut db, &line)))
+                let result = catch_unwind(AssertUnwindSafe(|| dispatch(&mut db, &line)))
                     .unwrap_or_else(|panic| {
                         Err(anyhow!("database worker panicked: {}", text(&*panic)))
                     });
@@ -256,7 +275,7 @@ pub fn follow(path: &Path, address: &str, source: SocketAddr) -> Result<()> {
     let local = Database::open(path)?;
     local.replica_cursor()?;
     // Only start pulling after the listener binds and the database opens.
-    serve_with(local.clone(), address, move || {
+    serve_with(local.clone(), address, false, crate::dispatch, move || {
         thread::Builder::new()
             .name("yearwood-follower".into())
             .spawn(move || {
@@ -382,4 +401,48 @@ pub fn commit([writer, a, b]: [SocketAddr; 3], request: WriteRequest) -> Result<
         thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_millis(50));
     }
+}
+
+/// A retry is safe only within the same cluster history. Check the binding
+/// on the same authenticated connection that will carry the request.
+pub fn cluster_call(scope: &str, addresses: &str, request: Value) -> Result<()> {
+    ensure!(
+        std::env::var_os("YEARWOOD_TLS_DIR").is_some(),
+        "cluster client requires YEARWOOD_TLS_DIR"
+    );
+    ensure!(
+        serde_json::to_vec(&request)?.len() <= MAX_MESSAGE,
+        "request exceeds service limit"
+    );
+    let endpoints = addresses
+        .split(',')
+        .map(str::parse::<SocketAddr>)
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(
+        (1..=8).contains(&endpoints.len()) && endpoints.iter().all(|a| a.port() != 0),
+        "expected one to eight endpoints"
+    );
+    let mut failures = Vec::new();
+    for address in endpoints {
+        let attempt = || -> Result<Value> {
+            let mut peer = Peer::connect(address, ANSWER)?;
+            let bound: String = peer.call(&json!({"op":"identity"}), 4096)?;
+            ensure!(
+                bound == scope,
+                "expected cluster scope {scope}, got {bound}"
+            );
+            peer.call(&request, 8 * 1024 * 1024)
+        };
+        match attempt() {
+            Ok(reply) => {
+                println!("{reply}");
+                return Ok(());
+            }
+            Err(e) => failures.push(format!("{address} {e:#}")),
+        }
+    }
+    anyhow::bail!(
+        "no confirmed response, retry mutations unchanged ({})",
+        failures.join(", ")
+    )
 }

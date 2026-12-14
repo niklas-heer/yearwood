@@ -168,7 +168,7 @@ fn main() -> Result<()> {
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "disk")]
     let usage = format!(
-        "{USAGE}\nyearwood refunds DB CHECKPOINT FUNCTION CUSTOMER_COLUMN NEW_HTML\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM | agent-resume DB BRANCH\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood snapshot ADDRESS NEW_ARCHIVE [CURSOR] | export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood cluster CONFIG SHARD FILE JSON"
+        "{USAGE}\nyearwood refunds DB CHECKPOINT FUNCTION CUSTOMER_COLUMN NEW_HTML\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM | agent-resume DB BRANCH\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood snapshot ADDRESS NEW_ARCHIVE [CURSOR] | export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood cluster CONFIG SHARD FILE JSON\nyearwood cluster-serve CONFIG SHARD REPLICA ADDRESS | cluster-call SCOPE ADDRESSES JSON"
     );
     #[cfg(not(feature = "disk"))]
     let usage = USAGE;
@@ -180,6 +180,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     match args.as_slice() {
+        #[cfg(feature = "disk")]
+        [cmd, config, shard, path, address] if cmd == "cluster-serve" => {
+            cluster::serve(config.clone(), shard.clone(), Path::new(path), address)
+        }
+        #[cfg(feature = "disk")]
+        [cmd, scope, addresses, request] if cmd == "cluster-call" => {
+            service::cluster_call(scope, addresses, serde_json::from_str(request)?)
+        }
         #[cfg(feature = "disk")]
         [cmd, config, shard, path, input] if cmd == "cluster" => {
             cluster::run(config, shard, Path::new(path), input)

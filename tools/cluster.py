@@ -175,7 +175,7 @@ class Shard:
         return self.request("txn", transaction).get("succeeded", False)
 
     def call(self, message):
-        if message["op"] == "placement":
+        if message["op"] in ("placement", "resolve"):
             return {"shard": self.name, "cluster_id": self.cluster}
         if message["op"] == "branch_reply":
             return self.read(self.key("branches/" + str(message["id"])))

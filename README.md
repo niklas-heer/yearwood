@@ -31,7 +31,7 @@ For the full experiment, [replay 100 million orders](docs/pricing.md) and export
 - [Create a shop and replay bookings](docs/relational.md) through the embedded Rust API or the JSON CLI.
 - [Run a writer and local read replicas](docs/service.md) with the same executable.
 - [Retry an atomic batch and wait for a second copy](docs/coordination.md).
-- [Coordinate authenticated writes across shards](docs/cluster.md) with etcd.
+- [Coordinate authenticated writes across shards](docs/cluster.md) with etcd. [Try two service endpoints](docs/cluster.md#serve-a-shard-to-application-clients) for automatic client failover.
 - [Export and restore a history](docs/relational.md#archive-and-verify-a-history) or [back up a live writer to S3](docs/s3.md).
 - [Reproduce the 100-million-request run](docs/scaling.md#relational-workload) under a 256 MB memory limit.
 

@@ -306,6 +306,15 @@ impl Database {
     pub fn next_commit(&self, after: Cursor) -> Result<Option<Commit>> {
         let s = self.snapshot()?;
         ensure!(!s.replica, "expected a writable source");
+        Self::commit_after(s, after)
+    }
+    /// Export committed facts from a cluster replica after checking the shard tip.
+    pub fn replica_commit(&self, after: Cursor) -> Result<Option<Commit>> {
+        let s = self.snapshot()?;
+        ensure!(s.replica, "expected a replica");
+        Self::commit_after(s, after)
+    }
+    fn commit_after(s: Snapshot, after: Cursor) -> Result<Option<Commit>> {
         ensure!(
             after.0 >= 0 && s.digest(after.0)? == after.1,
             "history diverged at {}",

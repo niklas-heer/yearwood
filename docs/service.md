@@ -19,7 +19,7 @@ Set `YEARWOOD_TLS_DIR` on each server, follower and `commit` client to enable mu
 
 Missing or invalid credentials stop startup when this variable is set. Use a dedicated authority. Every accepted client can run every operation that the database role permits. Restart after rotating certificates. Run `python3 -B tools/test_tls.py target/release/yearwood` with OpenSSL 3 to exercise certificate refusal and confirmed writes.
 
-Without this variable, the service uses plaintext loopback for local experiments. Anyone on the machine who can reach the port can access it. Cluster mode has [separate, required TLS settings](cluster.md).
+Without this variable, the service uses plaintext loopback for local experiments. Anyone on the machine who can reach the port can access it. The [cluster service](cluster.md#serve-a-shard-to-application-clients) requires mutual TLS. Its connection to etcd has separate credentials.
 
 ## Supervise a writer
 

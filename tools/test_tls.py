@@ -1,36 +1,14 @@
 """Check the real TLS listener, follower and commit client on loopback."""
 
 import argparse
-import contextlib
 import json
-import os
 import shutil
 import socket
 import subprocess
 import tempfile
 from pathlib import Path
 
-from test_cluster import certificates
-
-
-def identity(path, name):
-    directory = path / name
-    directory.mkdir()
-    for src, dest in [("ca.crt", "ca.crt"), (f"{name}.crt", "identity.crt"), (f"{name}.key", "identity.key")]:
-        shutil.copy(path / src, directory / dest)
-    return {**os.environ, "YEARWOOD_TLS_DIR": str(directory)}
-
-
-@contextlib.contextmanager
-def serve(exe, env, *args):
-    with subprocess.Popen([exe, *args], env=env, stdout=subprocess.PIPE, text=True) as process:
-        try:
-            address = process.stdout.readline().strip()
-            if not address:
-                raise RuntimeError("no listening address")
-            yield address
-        finally:
-            process.kill()
+from test_cluster import certificates, identity, serve
 
 
 def main(exe):

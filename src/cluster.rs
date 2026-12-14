@@ -231,3 +231,60 @@ pub fn run(config: &str, shard: &str, path: &Path, input: &str) -> Result<()> {
     );
     Ok(())
 }
+
+fn gateway(config: &str, shard: &str) -> Result<(Transport, String)> {
+    let mut transport = Transport::connect(config, shard)?;
+    let placement: Value = transport.call(json!({"op":"resolve"}))?;
+    let group = placement["cluster_id"]
+        .as_str()
+        .context("missing cluster identity")?;
+    Ok((transport, format!("{group}/{shard}")))
+}
+
+/// Hold one authenticated transport per service. Reconnect and verify the
+/// original scope after a transport error. Only local operators can seed or
+/// allocate tenants. Clients receive no coordinator credentials.
+pub fn serve(config: String, shard: String, path: &Path, address: &str) -> Result<()> {
+    ensure!(
+        std::env::var_os("YEARWOOD_TLS_DIR").is_some(),
+        "cluster service requires YEARWOOD_TLS_DIR"
+    );
+    let mut db = Database::open(path)?;
+    db.replica_cursor()?;
+    let (mut active, scope) = gateway(&config, &shard)?;
+    let remote = active.head()?;
+    active.catch_up(&mut db, remote)?;
+    let mut session = Some(active);
+    crate::service::serve_with(
+        db,
+        address,
+        true,
+        move |db, line| {
+            let request: Value = serde_json::from_str(line)?;
+            let op = request["op"].as_str().context("missing operation")?;
+            match op {
+                "identity" => return Ok(json!(scope)),
+                "seed" | "placement" => bail!("operator operation"),
+                _ => {}
+            }
+            let mut transport = match session.take() {
+                Some(active) => active,
+                None => {
+                    let (active, bound) = gateway(&config, &shard)?;
+                    ensure!(bound == scope, "cluster scope changed");
+                    active
+                }
+            };
+            let reply = if op == "changes" {
+                let remote = transport.head()?;
+                transport.catch_up(db, remote)?;
+                json!(db.replica_commit(serde_json::from_value(request["after"].clone())?)?)
+            } else {
+                execute(db, &mut transport, request)?
+            };
+            session = Some(transport);
+            Ok(reply)
+        },
+        || Ok(()),
+    )
+}
