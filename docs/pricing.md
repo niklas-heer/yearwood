@@ -48,7 +48,7 @@ Open the file locally. Search by customer number or download the filtered rows a
 
 The report requires a finished checkpoint and a mapped function that returns charges in cents. The fourth argument after `refunds` selects the customer column, counting from zero. The report scans one checkpoint at a time. Memory grows with the number of distinct customers. It includes customer IDs and totals, so keep it private.
 
-To let an agent repeat the experiment, run the [example client](../tools/reprice.py). It asks Yearwood for a separate branch, changes the function and resumes in pages. The operator chooses the report path. After an interruption, pass `--resume BRANCH` with the branch number from the first line.
+To let an agent repeat the experiment, run the [example client](../tools/reprice.py). It asks Yearwood for a separate branch, changes the function and resumes in pages. The operator chooses the report path. Allow another 5 GB of disk space for the second 100-million-order replay. After an interruption, pass `--resume BRANCH` with the branch number from the first line.
 
 ```sh
 python3 tools/reprice.py target/release/yearwood orders.db agent.html
@@ -61,3 +61,5 @@ On one Linux host, the disk-backed example recorded 100 million synthetic orders
 The independent scan checked 200 million charges in 44.02 seconds. The scan and full integrity check together took 91.98 seconds. Generating the offline report took another 53.02 seconds and peaked at 77,700 KiB RSS under the same limit. The report found 60 million decreases across 100,000 customers. They totaled 61,178,002,966 cents. Original charges totaled 764,999,971,518 cents and replayed charges totaled 703,821,968,552 cents.
 
 These timings cover batched calculations on one machine. They exclude installation, serving traffic and uploading a backup. The smaller [interactive demo](../README.md#try-a-pricing-replay) runs on ordinary typed rows.
+
+The agent repeated the full experiment on a second branch. Replay and report generation together took 144.96 seconds, starting from the existing database. Both reports agreed on every customer amount. Ten cold CLI reads of the first batch after both replays took 12.14 ms at the median and 40.73 ms at the slowest. These times include process startup, decoding 800 results and parsing the JSON reply. Each probe started with zero cached file pages. The final integrity check covered all three histories in 59.31 seconds.

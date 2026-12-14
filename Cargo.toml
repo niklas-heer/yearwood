@@ -1,6 +1,6 @@
 [package]
 name = "yearwood"
-version = "0.1.0"
+version = "0.2.0-dev"
 edition = "2024"
 rust-version = "1.97.1"
 description = "An experimental embedded database with replayable history and writable branches"

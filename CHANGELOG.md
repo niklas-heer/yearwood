@@ -1,3 +1,13 @@
+# Unreleased
+
+The development build reports 0.2.0-dev. [Run the demonstration and recovery checks](docs/roadmap.md) from source.
+
+- Run independent Morrow calculations in column batches. Compare decisions, resume an agent experiment and export per-customer refunds.
+- Export a running writer at a fixed commit. Use a local S3 emulator or explicitly select an AWS region.
+- Coordinate forks and replay across clients. Place independent tenant histories, store large commits in S3 and retry through authenticated Yearwood endpoints.
+
+The new build reads existing redb histories. Upgrade all readers before using maps. Version 0.1.0 cannot decode the new map records. Keep an export of the original history before upgrading.
+
 # Yearwood 0.1.0
 
 Yearwood keeps the original decisions when you change a business rule. Fork an earlier version, replay the same inputs through Morrow and inspect the rows that changed.

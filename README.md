@@ -8,11 +8,17 @@ Imagine a ticket shop that accidentally lets one buyer take every seat. When you
 
 The [relational workload](docs/relational.md) links shows, buyers and bookings. The three-seat demo below still uses its original format. Both formats are experimental. Use disposable data only.
 
+## Try the development build
+
+Run `mise run showcase` from a trusted checkout with the [build tools](#development) and Python 3.11 or later. Open the printed HTML path to review 100,001 orders and download the affected customers as CSV. The [roadmap](docs/roadmap.md) shows how to test all eight stages.
+
+The development build reports `0.2.0-dev`. Build from source for agent replay, customer reports, live backups and cluster endpoints. Upgrade all readers before writing a map. The published 0.1.0 binary cannot read those records.
+
 ## Install 0.1.0
 
 Download the Linux x86-64 archive and `SHA256SUMS` from [GitHub Releases](https://github.com/niklas-heer/yearwood/releases). On Linux, run `sha256sum --check --ignore-missing SHA256SUMS` in the download directory and check that the archive reports `OK`. Extract it and run `./yearwood --version` from the extracted directory.
 
-To build from source, install Rust with rustup, a C compiler and CMake. The checkout pins the Rust toolchain. Run `cargo build --locked --release`. A source build places the binary in `target/release/yearwood`. Only the S3 and cluster integrations require Python.
+To build from source, install Rust with rustup, a C compiler and CMake. The checkout pins the Rust toolchain. Run `cargo build --locked --release`. A source build places the binary in `target/release/yearwood`. The S3 transport, cluster integrations and example agent use Python.
 
 ## Try a pricing replay
 
@@ -22,7 +28,7 @@ To build from source, install Rust with rustup, a C compiler and CMake. The chec
 
 Open `refunds.html` in a browser. Pick a discount to see exactly which orders would change. Then [give an agent a writable fork](docs/agent.md) to test its own edits. The report uses local data and works offline.
 
-For the full experiment, [replay 100 million orders](docs/pricing.md) and export the refund due to each customer. The guide includes an agent client and measurements under a 256 MB limit.
+You can also [replay 100 million orders](docs/pricing.md) and export customer refunds. The guide includes an agent client and measurements under a 256 MB limit.
 
 ## Try the relational store
 
@@ -76,8 +82,8 @@ With [mise](https://mise.jdx.dev/), review `mise.toml`, then run `mise trust`, `
 cargo fmt --all -- --check
 cargo check --locked --all-targets --all-features
 cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features
 cargo test --locked --no-default-features
+cargo test --locked --all-features
 ```
 
 Run `cargo run --locked -- sweep 1000` to simulate 1,000 repeatable scenarios with partial writes, full disks and lost replies. The simulator checks retries against a separate list of seat owners. The tests also kill a writer and reopen the file. Power loss and simultaneous writers remain outside this model.

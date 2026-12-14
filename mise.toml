@@ -7,8 +7,8 @@ run = [
   "cargo fmt --all -- --check",
   "cargo check --locked --all-targets --all-features",
   "cargo clippy --locked --all-targets --all-features -- -D warnings",
-  "cargo test --locked --all-features",
   "cargo test --locked --no-default-features",
+  "cargo test --locked --all-features",
 ]
 
 [tasks.clean-debug]
@@ -18,3 +18,28 @@ run = "cargo clean --profile dev"
 [tasks.clean]
 description = "Remove all Cargo build artifacts"
 run = "cargo clean"
+
+[tasks.showcase]
+shell = "sh -c"
+description = "Replay 100,001 orders with an agent and print the local refund report path"
+run = '''
+set -eu
+cargo build --locked --release --bin yearwood --example pricing
+mkdir -p scratch
+work=$(mktemp -d "$PWD/scratch/orders.XXXXXXXX")
+target/release/examples/pricing "$work/shop.db" 100001
+python3 tools/reprice.py target/release/yearwood "$work/shop.db" "$work/refunds.html"
+printf 'Open %s/refunds.html\n' "$work"
+'''
+
+[tasks.check-growth]
+shell = "sh -c"
+description = "Test the same history through cluster failover and live backup with local etcd and Moto"
+run = '''
+set -eu
+etcd=$(command -v etcd) || { echo "Install etcd 3.6 and put etcd on PATH" >&2; exit 1; }
+cargo build --locked --release --bin yearwood --example pricing
+mkdir -p scratch
+TMPDIR="$PWD/scratch" uv run --no-project --with boto3==1.44.23 --with 'moto[server]==5.2.7' \
+  python -B tools/test_growth.py target/release/yearwood target/release/examples/pricing "$etcd"
+'''
