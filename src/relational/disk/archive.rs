@@ -154,8 +154,7 @@ impl Database {
         let expected = read::<32>(&mut input)?;
         publish(dest, |path| {
             let mut db = Self::create(path)?;
-            let mut v = 0;
-            while v < last {
+            db.rebuild((last, expected), |mut v| {
                 let count = u32::from_le_bytes(read(&mut input)?);
                 ensure!(
                     (1..=MAX_BATCH + 1).contains(&(count as usize)) && i64::from(count) <= last - v,
@@ -175,42 +174,95 @@ impl Database {
                     ensure!(encode(&record)? == data, "noncanonical record");
                     records.push(record);
                 }
-                db.receive(&records, digest)?;
-            }
-            ensure!(
-                input.read(&mut [0])? == 0 && db.snapshot()?.cursor()? == (last, expected),
-                "wrong archive tail"
-            );
-            db.verify()
+                Ok(Commit { records, digest })
+            })?;
+            ensure!(input.read(&mut [0])? == 0, "wrong archive tail");
+            Ok(())
         })
     }
 
-    fn receive(&mut self, records: &[Record], digest: DigestBytes) -> Result<()> {
-        self.transaction(|s, tx| {
-            let (mut last, _) = s.cursor()?;
-            let first = records.first().context("empty commit")?;
-            let mut parent = if first.command.is_none() {
-                if first.parent != 0 {
-                    s.record(first.parent)?;
-                }
-                first.parent
-            } else {
-                s.head(first.branch)?
-            };
-            for r in records {
-                last = last.checked_add(1).context("version overflow")?;
-                ensure!(
-                    r.version == last && r.branch == first.branch && r.parent == parent,
-                    "broken ancestry at {last}"
-                );
-                parent = last;
-            }
-            ensure!(
-                append(tx, s, records)?.1 == digest,
-                "wrong digest at {last}"
-            );
-            Ok(())
+    /// Verify a stream in a private scratch file. No partial replica is exposed.
+    pub fn verify_stream(
+        target: Cursor,
+        mut fetch: impl FnMut(Version) -> Result<Commit>,
+    ) -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let path = work.path().join("replica");
+        Self::initialize(&path, "replica")?;
+        Self::open(&path)?.rebuild(target, |v| {
+            let commit = fetch(v)?;
+            commit.validate()?;
+            Ok(commit)
         })
+    }
+
+    // Only private files use deferred flushes. Preserve logical boundaries
+    // so the next commit can see prior rows, schemas and newly created forks.
+    fn rebuild(
+        &mut self,
+        target: Cursor,
+        mut next: impl FnMut(Version) -> Result<Commit>,
+    ) -> Result<()> {
+        let mut cursor = Self::genesis_cursor();
+        let mut since_flush = 0;
+        while cursor.0 < target.0 {
+            let commit = next(cursor.0)?;
+            let tip = commit.cursor()?;
+            ensure!(
+                tip.0 > cursor.0 && tip.0 <= target.0,
+                "invalid archive position"
+            );
+            since_flush += 1;
+            let mut tx = self.engine.begin_write()?;
+            if tip.0 == target.0 || since_flush == 128 || commit.records.len() >= 1024 {
+                since_flush = 0;
+            } else {
+                tx.set_durability(redb::Durability::None)?;
+            }
+            Self::stage(&self.snapshot()?, &tx, &commit.records, commit.digest)?;
+            self.finish(tx)?;
+            cursor = tip;
+        }
+        ensure!(
+            cursor == target && self.cursor()? == target,
+            "wrong archive tail"
+        );
+        self.verify()
+    }
+
+    fn receive(&mut self, records: &[Record], digest: DigestBytes) -> Result<()> {
+        self.transaction(|s, tx| Self::stage(s, tx, records, digest))
+    }
+
+    fn stage(
+        s: &Snapshot,
+        tx: &WriteTransaction,
+        records: &[Record],
+        digest: DigestBytes,
+    ) -> Result<()> {
+        let (mut last, _) = s.cursor()?;
+        let first = records.first().context("empty commit")?;
+        let mut parent = if first.command.is_none() {
+            if first.parent != 0 {
+                s.record(first.parent)?;
+            }
+            first.parent
+        } else {
+            s.head(first.branch)?
+        };
+        for r in records {
+            last = last.checked_add(1).context("version overflow")?;
+            ensure!(
+                r.version == last && r.branch == first.branch && r.parent == parent,
+                "broken ancestry at {last}"
+            );
+            parent = last;
+        }
+        ensure!(
+            append(tx, s, records)?.1 == digest,
+            "wrong digest at {last}"
+        );
+        Ok(())
     }
 
     pub fn verify(&self) -> Result<()> {
@@ -280,6 +332,17 @@ pub struct Commit {
     pub(super) digest: DigestBytes,
 }
 impl Commit {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.records.len() <= MAX_BATCH + 1, "oversized commit");
+        for r in &self.records {
+            let data = encode(r)?;
+            ensure!(
+                unpack(r.version, r.branch, r.parent, &data)? == *r,
+                "invalid record"
+            );
+        }
+        Ok(())
+    }
     pub fn cursor(&self) -> Result<Cursor> {
         Ok((
             self.records.last().context("empty commit")?.version,
@@ -346,14 +409,7 @@ impl Database {
     /// The caller must trust the source. A hash chain cannot authenticate a writer.
     pub fn apply_commit(&mut self, commit: Commit) -> Result<()> {
         self.replica_cursor()?;
-        ensure!(commit.records.len() <= MAX_BATCH + 1, "oversized commit");
-        for r in &commit.records {
-            let data = encode(r)?;
-            ensure!(
-                unpack(r.version, r.branch, r.parent, &data)? == *r,
-                "invalid record"
-            );
-        }
+        commit.validate()?;
         self.receive(&commit.records, commit.digest)
     }
 }

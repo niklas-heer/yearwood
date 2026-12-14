@@ -56,22 +56,12 @@ fn history(
     );
     for (i, &target) in header.tips.iter().enumerate() {
         let Some(target) = target else { continue };
-        let work = tempfile::tempdir()?;
-        let path = work.path().join("replica");
-        Database::create_replica(&path)?;
-        let mut db = Database::open(&path)?;
         let mut cursor = None;
-        while cursor != Some(target) {
+        Database::verify_stream(target, |_| {
             let commit = next(i, cursor)?;
-            let tip = commit.cursor()?;
-            ensure!(
-                tip.0 <= target.0 && tip.0 > cursor.map_or(0, |c| c.0),
-                "invalid archive position"
-            );
-            db.apply_commit(commit)?;
-            cursor = Some(tip);
-        }
-        db.verify()?;
+            cursor = Some(commit.cursor()?);
+            Ok(commit)
+        })?;
     }
     Ok(())
 }

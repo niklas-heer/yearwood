@@ -40,3 +40,7 @@ On one Linux host, eight clients completed 100,000 durable batches in 470.614 se
 ### Concurrent write comparison
 
 I alternated the release binary at `885388b` with the grouped writer on the same host. Each run used eight clients, 500 writes per branch and a fresh file. The three pairs went from 810.6 to 1,451.3, 196.0 to 515.8 and 190.2 to 767.2 batches per second. The 99th percentile went from 14.127 to 15.264 ms in the fastest pair. It fell from 92.340 to 22.184 ms and from 90.702 to 14.530 ms in the other two. Host load varied during compilation. All six files verified. These short runs measure independent branches. A single busy branch still requires a flush for each new request.
+
+### Restore many small commits
+
+An archive with 1,000 separate buyer writes and 1,000 receipts took 1.608, 12.781 and 5.930 seconds to restore with the release build at `885388b`. The same archive took 0.080, 0.197 and 0.246 seconds with deferred flushes during the private rebuild. Exporting each restored file reproduced the input archive byte for byte. Timings include opening the CLI and verifying the rebuilt history. They exclude the comparison export. Large batches have a different cost profile.

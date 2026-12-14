@@ -213,3 +213,37 @@ fn feed_checks_the_prefix_and_rolls_back_a_changed_commit() -> Result<()> {
     assert_eq!(reader.replica_cursor()?, after);
     reader.verify()
 }
+
+#[test]
+fn restored_history_crosses_flush_boundaries_and_rejects_late_damage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = |name: &str| dir.path().join(name);
+    let mut db = Database::create(&path("source"))?;
+    let mut branch = 0;
+    for id in 0..133 {
+        if id == 126 {
+            branch = db.fork(db.head(0)?)?;
+        }
+        db.write(
+            branch,
+            &[Buyer {
+                id,
+                name: "Ada".into(),
+            }],
+        )?;
+    }
+    let archive = path("history");
+    db.export(&archive)?;
+    let dest = path("rebuilt");
+    Database::restore(&archive, &dest)?;
+    let restored = Database::open(&dest)?;
+    assert_eq!(restored.cursor()?, db.cursor()?);
+    restored.export(&path("roundtrip"))?;
+    let mut bytes = fs::read(&archive)?;
+    assert_eq!(bytes, fs::read(path("roundtrip"))?);
+    bytes.pop();
+    fs::write(&archive, bytes)?;
+    assert!(Database::restore(&archive, &path("incomplete")).is_err());
+    assert!(!path("incomplete").exists());
+    Ok(())
+}

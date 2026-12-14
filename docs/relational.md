@@ -51,7 +51,7 @@ The [local service](service.md) accepts these same JSON requests over a loopback
 
 Export pins a read snapshot and checks the record checksums and commit digests. The archive carries the runtime identity, default rule and ordered commands with their recorded effects. It omits storage pages. A long export can delay page reuse while writers append records.
 
-Restore rebuilds the indexes in a private directory on the destination filesystem. It verifies the history and branch heads before publishing a new file via a hard link. Existing destinations and legacy SQLite sidecars stop publication. A filesystem must support hard links.
+Restore rebuilds the indexes in a private directory on the destination filesystem. Only that private rebuild can defer disk flushes. It flushes every 128 commits, after any commit with at least 1,024 records and at the final commit. Live writes and follower acknowledgments keep their original durability. It verifies the history and branch heads before publishing a new file via a hard link. Existing destinations and legacy SQLite sidecars stop publication. A filesystem must support hard links.
 
 `verify` also checks every derived row pointer. It can take much longer than opening the database. Neither restore nor verification runs Morrow. A digest detects accidental changes. Get archives from a trusted source, since someone who can rewrite a whole archive can also recompute its digests.
 
