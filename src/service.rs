@@ -4,6 +4,7 @@
 //! Connection threads validate each line and wait for the worker's answer,
 //! which it sends only after `dispatch` has returned. See `docs/service.md`.
 
+mod tls;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -77,6 +78,7 @@ fn serve_with(db: Database, address: &str, start: impl FnOnce() -> Result<()>) -
         "{address} is not a loopback address; the service only listens locally"
     );
     let listener = TcpListener::bind(&addresses[..]).with_context(|| format!("bind {address}"))?;
+    let config = tls::server()?;
     let jobs = start_worker(db)?;
     start()?;
     let mut stdout = io::stdout().lock();
@@ -94,9 +96,10 @@ fn serve_with(db: Database, address: &str, start: impl FnOnce() -> Result<()>) -
         };
         let slot = Slot::take(&open);
         if slot.is_none() {
-            if stream
-                .set_write_timeout(Some(Duration::from_millis(100)))
-                .is_ok()
+            if config.is_none()
+                && stream
+                    .set_write_timeout(Some(Duration::from_millis(100)))
+                    .is_ok()
             {
                 let _ = send(&mut stream, &error("too many connections"));
             }
@@ -104,9 +107,10 @@ fn serve_with(db: Database, address: &str, start: impl FnOnce() -> Result<()>) -
         }
         let jobs = jobs.clone();
         let updates = Arc::clone(&updates);
+        let config = config.clone();
         thread::spawn(move || {
             let _slot = slot;
-            let _ = connection(stream, &jobs, &updates);
+            let _ = connection(stream, &jobs, &updates, config);
         });
     }
     Ok(())
@@ -132,11 +136,15 @@ fn start_worker(mut db: Database) -> Result<SyncSender<Job>> {
     Ok(jobs)
 }
 
-fn connection(stream: TcpStream, jobs: &SyncSender<Job>, updates: &Updates) -> io::Result<()> {
+fn connection(
+    stream: TcpStream,
+    jobs: &SyncSender<Job>,
+    updates: &Updates,
+    config: Option<Arc<rustls::ServerConfig>>,
+) -> Result<()> {
     stream.set_read_timeout(Some(IDLE))?;
     stream.set_write_timeout(Some(IDLE))?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(tls::accept(stream, config)?);
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -152,7 +160,7 @@ fn connection(stream: TcpStream, jobs: &SyncSender<Job>, updates: &Updates) -> i
         } else {
             answer(&line, jobs, updates)
         };
-        send(&mut writer, &reply)?;
+        send(reader.get_mut(), &reply)?;
     }
 }
 
@@ -203,10 +211,11 @@ fn dispatch_job(line: &str, jobs: &SyncSender<Job>) -> Value {
     }
 }
 
-fn send(stream: &mut TcpStream, reply: &Value) -> io::Result<()> {
+fn send(stream: &mut impl Write, reply: &Value) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(reply)?;
     bytes.push(b'\n');
-    stream.write_all(&bytes)
+    stream.write_all(&bytes)?;
+    stream.flush()
 }
 
 fn error(message: impl Into<String>) -> Value {
@@ -267,14 +276,14 @@ pub fn follow(path: &Path, address: &str, source: SocketAddr) -> Result<()> {
     })
 }
 
-struct Peer(BufReader<TcpStream>);
+struct Peer(BufReader<Box<dyn tls::Wire>>);
 
 impl Peer {
     fn connect(address: SocketAddr, timeout: Duration) -> Result<Self> {
         let stream = TcpStream::connect_timeout(&address, timeout.min(Duration::from_secs(3)))?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
-        Ok(Self(BufReader::new(stream)))
+        Ok(Self(BufReader::new(tls::connect(stream)?)))
     }
 
     fn call<T: serde::de::DeserializeOwned>(&mut self, request: &Value, limit: u64) -> Result<T> {

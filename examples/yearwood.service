@@ -1,0 +1,16 @@
+[Unit]
+Description=Yearwood local writer
+After=network.target
+
+[Service]
+Type=exec
+Environment=YEARWOOD_TLS_DIR=%h/.config/yearwood/tls
+Environment=PATH=%h/.local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env yearwood serve %h/.local/share/yearwood/app.db 127.0.0.1:7400
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
