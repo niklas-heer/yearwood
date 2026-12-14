@@ -9,6 +9,8 @@ use yearwood::{
 #[cfg(feature = "disk")]
 mod service;
 #[cfg(feature = "disk")]
+mod workbench;
+#[cfg(feature = "disk")]
 fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serde_json::Value> {
     use serde_json::to_value;
     use yearwood::relational::{Command, Version};
@@ -146,7 +148,7 @@ fn main() -> Result<()> {
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "disk")]
     let usage = format!(
-        "{USAGE}\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON"
+        "{USAGE}\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON"
     );
     #[cfg(not(feature = "disk"))]
     let usage = USAGE;
@@ -155,6 +157,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
     match args.as_slice() {
+        #[cfg(feature = "disk")]
+        [cmd, path, report] if cmd == "pricing" => {
+            workbench::pricing(Path::new(path), Path::new(report))
+        }
+        #[cfg(feature = "disk")]
+        [cmd, path, from] if cmd == "agent" => workbench::agent(Path::new(path), from.parse()?),
         #[cfg(feature = "disk")]
         [cmd, writer, a, b, input] if cmd == "commit" => {
             let peers = [writer.parse()?, a.parse()?, b.parse()?];

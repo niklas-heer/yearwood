@@ -1,0 +1,44 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yearwood · Pricing replay</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#153832;background:#f6f5ee;font:16px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:980px;margin:auto;padding:28px 5% 72px}header,.bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}header{border-bottom:1px solid #c7d0c9;padding-bottom:22px}strong{font-size:21px;letter-spacing:-.7px}small,.tag{font:12px monospace;letter-spacing:.08em;text-transform:uppercase}.tag{color:#246550;background:#deecdf;padding:7px 10px;border-radius:4px}svg{vertical-align:middle;margin-right:8px}h1{font:normal clamp(38px,6vw,65px)/1.08 Georgia,serif;letter-spacing:-.05em;margin:40px 0 15px}p{margin:10px 0 24px;color:#49645c;max-width:650px}button,input{font:inherit;border:1px solid #bbccc1;background:transparent;padding:8px 14px;border-radius:7px;color:inherit}button{cursor:pointer}button[aria-pressed=true]{background:#164940;color:white;border-color:#164940}button:hover{border-color:#164940}.metrics{display:grid;grid-template-columns:repeat(3,1fr);margin:24px 0;gap:10px}.metrics div{background:#fffef9;border:1px solid #dee1d8;padding:18px;border-radius:12px}.metrics div:last-child{background:#164940;color:#fff}.metrics b{display:block;font:normal clamp(24px,4vw,36px) Georgia,serif;margin-top:8px}.track{height:12px;border-radius:5px;margin:6px 0 20px;background:#d6925b;overflow:hidden}.track div{background:#327e6a;height:100%}h2{font-size:21px;margin:0}table{width:100%;border-collapse:collapse;font-size:15px}th,td{text-align:right;padding:11px 6px;border-bottom:1px solid #d5dad1}th{font-size:13px;font-weight:500;color:#526960}td:first-child,th:first-child{text-align:left}td:last-child{color:#206451;font-weight:600}input{width:175px}.list{overflow:auto}#versions{font:14px monospace;margin:14px 0 32px}footer{margin-top:24px;font-size:13px;color:#49645c}@media(max-width:600px){.metrics{grid-template-columns:1fr}.metrics div{display:flex;justify-content:space-between;align-items:center;padding:12px}.metrics b{margin:0}table{font-size:13px}th,td{padding:10px 3px}}
+</style>
+<main><header><strong><svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#246550" stroke-width="2"><circle cx="16" cy="16" r="14"/><circle cx="15" cy="17" r="9"/><circle cx="14" cy="18" r="4"/></svg>Yearwood</strong><span class="tag">Original history preserved</span></header>
+<h1>Who paid too much?</h1>
+<p>Our shop missed a discount on orders of three or more items. We replayed all 24 orders on three separate branches. Pick a discount to inspect the refunds.</p>
+<div class="bar"><small>Volume discount</small><div id="options"></div></div>
+<section aria-live="polite">
+<div class="metrics"><div>Original revenue<b id="total"></b></div><div>Replayed revenue<b id="revised"></b></div><div>Refunds due<b id="refund"></b></div></div>
+<div class="bar"><small>Retained revenue</small><small id="rate"></small></div><div class="track"><div id="retained"></div></div>
+<div id="versions"></div></section>
+<div class="bar"><h2 id="heading"></h2><input id="search" aria-label="Filter by order ID" placeholder="Find an order"></div>
+<div class="list"><table><thead><tr><th>Order</th><th>Items</th><th>Paid</th><th>Replayed</th><th>Refund</th></tr></thead><tbody id="lines"></tbody></table></div>
+<footer>These are synthetic orders. Yearwood computed each result with Morrow and verified the database before creating this report. No payments were issued.</footer>
+</main>
+<script>
+const data=__YEARWOOD_DATA__;
+const el=id=>document.getElementById(id);
+const money=n=>(n/100).toLocaleString('en-US',{style:'currency',currency:'USD'});
+let selected=1;
+function render(){
+ const scenario=data.scenarios[selected],rows=scenario.changes;
+ Array.from(el('options').children).forEach((btn,i)=>btn.setAttribute('aria-pressed',String(i===selected)));
+ const refund=rows.reduce((n,r)=>n+r.before.paid-r.after.paid,0);
+ el('total').textContent=money(data.total);
+ el('revised').textContent=money(data.total-refund);
+ el('refund').textContent=money(refund);
+ const rate=100*refund/data.total;
+ el('rate').textContent=rate.toFixed(2)+'% refunded';
+ el('retained').style.width=(100-rate)+'%';
+ el('versions').textContent='Original v'+data.tip+'  →  Branch '+scenario.branch+' · v'+scenario.version;
+ const matches=rows.filter(r=>r.key.includes(el('search').value.toUpperCase()));
+ el('heading').textContent=matches.length+' of '+rows.length+' affected orders';
+ el('lines').replaceChildren(...matches.map(r=>{
+  const tr=document.createElement('tr');
+  for(const label of [r.key,r.before.units,money(r.before.paid),money(r.after.paid),money(r.before.paid-r.after.paid)])tr.insertCell().textContent=label;
+  return tr;
+ }));
+}
+data.scenarios.forEach((s,i)=>{const b=document.createElement('button');b.textContent=s.percent+'%';b.onclick=()=>{selected=i;render()};el('options').append(b,' ')});
+el('search').oninput=render;render();
+</script></html>

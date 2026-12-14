@@ -8,6 +8,14 @@ Imagine a ticket shop that accidentally lets one buyer take every seat. When you
 
 The [relational workload](docs/relational.md) links shows, buyers and bookings. The three-seat demo below still uses its original format. Both formats are experimental. Use disposable data only.
 
+## Try a pricing replay
+
+```sh
+cargo run --locked --release -- pricing shop.db refunds.html
+```
+
+Open `refunds.html` in a browser. Pick a discount to see exactly which orders would change. Then [give an agent a writable fork](docs/agent.md) to test its own edits. The report uses local data and works offline.
+
 ## Try the relational store
 
 - [Recalculate a charge with Morrow and compare branches](docs/functions.md).
