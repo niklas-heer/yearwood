@@ -259,13 +259,18 @@ class Partitions:
     def key(self, suffix):
         return encode((self.prefix + suffix).encode())
 
-    def home(self, i):
+    def home(self, i, count=1):
         if not self.pool:
             raise ValueError("empty placement pool")
-        name = max(
-            self.pool, key=lambda group: hashlib.sha256(f"{self.name}/{i}/{valid_name(group)}".encode()).digest()
+        ranked = sorted(
+            self.pool,
+            key=lambda group: hashlib.sha256(f"{self.name}/{i}/{valid_name(group)}".encode()).digest(),
+            reverse=True,
         )
-        return {"group": name, "cluster": str(self.shards[name]["cluster_id"])}
+        homes = [{"group": name, "cluster": str(self.shards[name]["cluster_id"])} for name in ranked]
+        if count == 1:
+            return homes[0]
+        return {"buckets": [homes[j % len(homes)] for j in range(count)]}
 
     def client(self, home):
         group = home["group"]
@@ -292,38 +297,121 @@ class Partitions:
 
         return (bases, response["header"]["revision"]) if with_revision else bases
 
-    def fetch(self, home, digest):
+    def read_body(self, home, digest):
         data = self.client(home).read(self.key("data/" + digest))
         if data is None or hashlib.sha256(canonical(data)).hexdigest() != digest:
             raise ValueError("missing or damaged partition payload")
         return data
 
+    def put_body(self, home, data):
+        digest = hashlib.sha256(canonical(data)).hexdigest()
+        key = self.key("data/" + digest)
+        self.client(home).request("txn", {"compare": [check(key)], "success": [entry(key, data)]})
+        return digest
+
+    def fetch(self, home, digest):
+        if "buckets" not in home:
+            return self.read_body(home, digest)
+        buckets = home["buckets"]
+        manifest = self.client(buckets[0]).read(self.key(f"split/{len(buckets)}/{digest}"))
+        if not manifest:
+            raise ValueError("missing partition manifest")
+        records = []
+        for i, body in manifest["chunks"]:
+            records.extend(self.read_body(buckets[i], body))
+        records.sort(key=lambda r: r["version"])
+        data = {"records": records, "digest": manifest["digest"]}
+        if hashlib.sha256(canonical(data)).hexdigest() != digest:
+            raise ValueError("damaged partition manifest")
+        return data
+
+    @staticmethod
+    def bucket(record, count):
+        command = record["command"] or {}
+        if command.get("op") == "applied":
+            command = command["call"]["target"]
+        key = command.get("key")
+        if key is None:
+            return 0
+        # The first eight bytes already select the logical partition.
+        return int.from_bytes(hashlib.sha256(key.encode()).digest()[8:16], "big") % count
+
     def stage(self, home, data):
         raw = canonical(data)
         if len(raw) > 768 * 1024:
             raise ValueError("partition commit exceeds 768 KiB")
-        digest = hashlib.sha256(raw).hexdigest()
-        key = self.key("data/" + digest)
-        self.client(home).request("txn", {"compare": [check(key)], "success": [entry(key, data)]})
+        if "buckets" not in home:
+            digest = self.put_body(home, data)
+        else:
+            digest = hashlib.sha256(raw).hexdigest()
+            buckets = home["buckets"]
+            rows = {}
+            for record in data["records"]:
+                rows.setdefault(self.bucket(record, len(buckets)), []).append(record)
+            chunks = [[i, self.put_body(buckets[i], records)] for i, records in sorted(rows.items())]
+            manifest = {"digest": data["digest"], "chunks": chunks}
+            key = self.key(f"split/{len(buckets)}/{digest}")
+            self.client(buckets[0]).request("txn", {"compare": [check(key)], "success": [entry(key, manifest)]})
+        # Verify the complete commit, including objects left by an interrupted move.
         self.fetch(home, digest)
         return digest
 
-    def rebalance(self):
+    def migrate(self, i, old, target, budget):
+        # A concurrent append cannot change an already verified prefix.
+        # Save that prefix separately so writes need not wait for the copy.
+        key = self.key(f"part/{i}")
+        progress = self.key(f"move/{i}")
+        previous = self.router.read(progress)
+        move = {"epoch": old["epoch"], "target": target}
+        after = previous["through"] if previous and previous["move"] == move else 0
+        tip = old["tip"][0] if old["tip"] else 0
+        if after > tip:
+            raise ValueError("migration checkpoint ahead of source")
+        copied = 0
+        while after < tip and copied < budget:
+            edge = self.router.read(self.key(f"edge/{i}/{after}"))
+            if not edge or not after < edge["end"] <= tip:
+                raise ValueError("invalid edge")
+            data = self.fetch(old["home"], edge["digest"])
+            if self.stage(target, data) != edge["digest"]:
+                raise ValueError("migration changed commit")
+            after = edge["end"]
+            copied += 1
+            if copied % 64 == 0 or copied == budget or after == tip:
+                current = {"move": move, "through": after}
+                if not self.cas([check(progress, previous)], [entry(progress, current)]):
+                    raise ValueError("concurrent migration, retry")
+                previous = current
+        if after == tip:
+            updated = {**old, "home": target, "epoch": old["epoch"] + 1}
+            if not self.cas([check(key, old), check(progress, previous)], [entry(key, updated)]):
+                return copied, False
+        return copied, after == tip
+
+    def rebalance(self, count=None, limit=None):
+        copied = 0
+        ready = True
         for i, old in enumerate(self.state()):
-            home = self.home(i)
+            n = count or len(old["home"].get("buckets", [old["home"]]))
+            home = self.home(i, n)
             if old["home"] == home:
                 continue
-            after = 0
-            while old["tip"] and after < old["tip"][0]:
-                edge = self.router.read(self.key(f"edge/{i}/{after}"))
-                data = self.fetch(old["home"], edge["digest"])
-                if self.stage(home, data) != edge["digest"] or edge["end"] <= after:
-                    raise ValueError("invalid edge")
-                after = edge["end"]
-            key = self.key(f"part/{i}")
-            if not self.cas([check(key, old)], [entry(key, {**old, "home": home, "epoch": old["epoch"] + 1})]):
-                raise ValueError("concurrent write or migration, retry rebalance")
-        return self.state()
+            budget = limit - copied if limit is not None else sys.maxsize
+            if budget == 0:
+                ready = False
+                break
+            moved, complete = self.migrate(i, old, home, budget)
+            copied += moved
+            if not complete:
+                if limit is None:
+                    raise ValueError("concurrent write or migration, retry rebalance")
+                ready = False
+                break
+        state = self.state()
+        if limit is None:
+            return state
+        ready = ready and all(b["home"] == self.home(i, count) for i, b in enumerate(state))
+        return {"ready": ready, "copied": copied, "state": state}
 
     def call(self, msg):
         op = msg["op"]
@@ -341,6 +429,12 @@ class Partitions:
             return self.rebalance() if self.automatic else self.state()
         if op == "rebalance":
             return self.rebalance()
+        if op == "repartition":
+            count = msg["buckets"]
+            limit = msg.get("limit", 64)
+            if type(count) is not int or not 1 <= count <= 32 or type(limit) is not int or not 1 <= limit <= 1024:
+                raise ValueError("expected 1 to 32 buckets and a limit of 1 to 1024 commits")
+            return self.rebalance(count, limit)
         if op == "next":
             edge = self.router.read(self.key(f"edge/{msg['part']}/{msg['after']}"))
             return self.fetch(msg["home"], edge["digest"])

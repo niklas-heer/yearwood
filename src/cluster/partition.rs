@@ -260,7 +260,7 @@ pub fn partition(config: &str, name: &str, cache: &Path, input: &str) -> Result<
     let q: Value = serde_json::from_str(input)?;
     let op = q["op"].as_str().context("missing partition operation")?;
     let mut t = Transport::connect(config, &format!("+{name}"))?;
-    if matches!(op, "create" | "state" | "rebalance") {
+    if matches!(op, "create" | "state" | "rebalance" | "repartition") {
         return t.call(q);
     }
     let mut publish = Value::Null;

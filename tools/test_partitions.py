@@ -10,6 +10,8 @@ from pathlib import Path
 
 from test_cluster import Group
 
+from cluster import Partitions
+
 
 def exercise(root, exe, east, west):
     config = root / "config.json"
@@ -35,7 +37,9 @@ def exercise(root, exe, east, west):
             raise RuntimeError(result.stderr)
         return json.loads(result.stdout)
 
+    repartition_test(lambda data, **opts: run(data, name="spread", **opts), config)
     replay_test(lambda data, **opts: run(data, name="trial", **opts))
+    assert run({"op": "repartition", "buckets": 2}, name="trial")["ready"]
     archive = root / "parts.backup"
     digest = subprocess.check_output([exe, "cluster-backup", config, "+trial", archive], text=True, timeout=30).strip()
     restore = [exe, "cluster-restore", config, "+copy", archive]
@@ -113,6 +117,7 @@ def exercise(root, exe, east, west):
     for i in [0, 1]:
         west.stop(i)
     run(transfer(55, 55, 5), fail=True)
+    run({"op": "scan", "table": "stock"}, name="spread", cache="missing-group", fail=True)
     assert run({"op": "state"})[1]["tip"][0] == 5
     for i in [0, 1]:
         west.start(i)
@@ -122,12 +127,72 @@ def exercise(root, exe, east, west):
     config.write_text(json.dumps(settings))
     moved = run({"op": "state"})
     assert moved[0]["epoch"] == 1 and moved[0]["home"]["group"] == "east"
+    merged = run({"op": "repartition", "buckets": 1}, name="spread")
+    assert merged["ready"] and merged["state"][0]["home"]["group"] == "east"
     west.close()
+    assert run({"op": "scan", "table": "stock"}, name="spread", cache="drained")["rows"]["a"]["qty"] == 6
     assert run(scan, "rebuilt")["rows"] == rows
     assert run(transfer(winner, winner)) == (results[0] or results[1])
     assert run(transfer(55, 55, 5))["1"][0] == 7
     assert run({"op": "get", "table": "accounts", "key": "a"})["command"]["values"]["balance"] == 55
     print("Atomic transfers, races, quorum loss, automatic migration and recovery passed")
+
+
+def repartition_test(call, config):
+    call({"op": "create", "count": 1})
+    table = {"op": "create_table", "table": "stock", "schema": {"columns": {"qty": "integer"}}}
+    scan = {"op": "scan", "table": "stock"}
+
+    def write(i, expected, setup=False):
+        commands = [table] if setup else []
+        commands += [{"op": "put", "table": "stock", "key": k, "values": {"qty": i}} for k in ("a", "b")]
+        return {"op": "transact", "id": i, "expected": [expected], "commands": commands}
+
+    first = write(1, 0, True)
+    receipt = call(first)
+    pin = call({"op": "pin", "id": 2})
+    call(write(3, 4))
+    split = {"op": "repartition", "buckets": 2, "limit": 1}
+    for invalid in [{"buckets": 0}, {"buckets": 33}, {"limit": False}]:
+        call({**split, **invalid}, fail=True)
+    page = call(split)
+    assert not page["ready"] and page["copied"] == 1
+    assert page["state"][0]["epoch"] == 0
+    call(write(4, 7))
+    # A new client continues at the previous copy boundary.
+    assert not call(split, cache="second")["ready"]
+    assert call(scan, cache="before-cut")["rows"]["a"]["qty"] == 4
+
+    # Pause just before the epoch comparison. A competing writer must
+    # win without forcing another copy of the three older commits.
+    transport = Partitions(config, "spread")
+    cas = transport.cas
+
+    def race(checks, writes):
+        if checks[0]["key"] == transport.key("part/0"):
+            call(write(5, 10))
+        return cas(checks, writes)
+
+    transport.cas = race
+    assert not transport.call(split)["ready"]
+    done = call(split)
+    assert done["ready"] and done["copied"] == 1
+    assert call(split)["copied"] == 0
+    home = done["state"][0]["home"]
+    assert {h["group"] for h in home["buckets"]} == {"east", "west"}
+    # Both keys were in one commit. Check their actual storage groups.
+    edge = transport.router.read(transport.key("edge/0/0"))
+    manifest = transport.client(home["buckets"][0]).read(transport.key("split/2/" + edge["digest"]))
+    chunks = {i: transport.read_body(home["buckets"][i], digest) for i, digest in manifest["chunks"]}
+    assert [r["command"]["key"] for r in chunks[1]] == ["a"]
+    assert [r["command"]["key"] for r in chunks[0] if r["command"]["op"] == "put"] == ["b"]
+    assert call(first) == receipt
+    assert call({"op": "pin", "id": 2}) == pin
+    assert call({**scan, "at": 2}, cache="after-cut")["rows"]["b"]["qty"] == 1
+    assert call(scan)["rows"]["a"]["qty"] == 5
+    call(write(6, 13))
+    assert call(scan, cache="new-write")["rows"]["b"]["qty"] == 6
+    print("Key redistribution, bounded resume, cutover race, pinned reads and live writes passed")
 
 
 def replay_test(call):

@@ -20,9 +20,23 @@ A scan without a pin captures all tips in one directory transaction. To continue
 
 ## Move data
 
-The partition count stays fixed from 1 to 32. The client uses rendezvous hashing to place each partition. Change the placement list to add or drain a storage group. Keep the old credentials and endpoints available during the move. Run `yearwood partition config.json demo cache '{"op":"rebalance"}'` or enable `"auto_rebalance":true` for migration on the next state lookup. Keep placement settings consistent across clients.
+The logical partition count stays fixed from 1 to 32. You can [split the rows within each partition](#spread-existing-rows-across-groups) as the database grows. The client uses rendezvous hashing to place each partition. Change the placement list to add or drain a storage group. Keep the old credentials and endpoints available during the move. Run `yearwood partition config.json demo cache '{"op":"rebalance"}'` or enable `"auto_rebalance":true` for migration on the next state lookup. Keep placement settings consistent across clients.
 
 The client copies and checks immutable payloads, then changes the home only if the previous home, epoch and tip still match. A competing write or move may require a retry. Each move increments the epoch. Old readers can finish on the previous group while it remains available. Check the new state and rebuild an empty cache before retiring a group. Keep the directory running.
+
+## Spread existing rows across groups
+
+Upgrade every client before splitting storage. To spread an existing database over two groups, put both names in `placement`. Run the following command and repeat it until `ready` is true.
+
+```sh
+yearwood partition config.json demo cache '{"op":"repartition","buckets":2,"limit":64}'
+```
+
+The command copies up to 64 commits in this invocation. Choose 1 to 32 buckets per logical partition and a limit of 1 to 1,024 commits. The reply includes `copied` and the current `state`. Set `buckets` to 1 to merge each partition back onto a single group. A regular `rebalance` keeps the current bucket count.
+
+Each bucket holds the history for a subset of row keys. The client uses bytes 9 through 16 of the key's SHA-256 digest and takes the remainder modulo the bucket count. It assigns buckets in turn to groups ranked by rendezvous hashing. Bucket zero also stores schema changes, branch records and a manifest for each commit. The client fetches the pieces, orders them by version and verifies the original commit digest. A cold read still rebuilds a whole logical partition. The split adds network requests and requires access to every group holding a piece.
+
+Writers keep using the old placement during the copy. The client saves progress every 64 commits and at the end of a page. If a writer wins the final comparison, the next invocation copies the extra commits. A busy writer can delay completion. Each logical partition switches independently. Heads, branch IDs, pins and receipts stay the same. A [coordinated backup](cluster.md#recover-a-coordinated-history) includes the complete history and leaves physical placement to the restore destination.
 
 ## What commits and what can fail
 
