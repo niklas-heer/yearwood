@@ -305,7 +305,14 @@ class Partitions:
         if op == "next":
             edge = self.router.read(self.key(f"edge/{msg['part']}/{msg['after']}"))
             return self.fetch(msg["home"], edge["digest"])
+        if op == "branch":
+            return self.router.read(self.key(f"branch/{msg['id']}"))
         receipt = self.key(f"receipt/{msg['id']}")
+        if op == "pin":
+            point = self.router.read(receipt)
+            if point is None or point.get("kind") != "pin":
+                raise ValueError("unknown snapshot ID")
+            return point["tips"]["snapshot"]
         prior = self.router.read(receipt)
         if prior:
             if prior["hash"] != msg["hash"]:
@@ -318,6 +325,13 @@ class Partitions:
         checks = [check(receipt)]
         writes = []
         tips = {}
+        for i, base in enumerate(msg.get("guard", [])):
+            checks.append(check(self.key(f"part/{i}"), base))
+        if "descriptor" in msg:
+            descriptor = msg["descriptor"]
+            key = self.key(f"branch/{descriptor['id']}")
+            checks.append(check(key, msg.get("previous")))
+            writes.append(entry(key, descriptor))
         for part in msg["parts"]:
             i, base, tip = part["part"], part["base"], part["tip"]
             key = self.key(f"part/{i}")
@@ -327,7 +341,8 @@ class Partitions:
             checks.extend([check(key, base), check(edge)])
             writes.extend([entry(key, {**base, "tip": tip}), entry(edge, {"end": tip[0], "digest": digest})])
             tips[str(i)] = tip
-        writes.append(entry(receipt, {"hash": msg["hash"], "tips": tips}))
+        tips = msg.get("reply", tips)
+        writes.append(entry(receipt, {"kind": msg["kind"], "hash": msg["hash"], "tips": tips}))
         if not self.cas(checks, writes):
             raise ValueError("concurrent write or migration, retry transaction")
         return tips

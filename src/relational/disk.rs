@@ -500,6 +500,13 @@ impl Database {
         self.snapshot()?.cursor()
     }
 
+    /// Pin a branch at its latest committed boundary in one read snapshot.
+    pub fn branch_cursor(&self, branch: Version) -> Result<Cursor> {
+        let s = self.snapshot()?;
+        let head = s.head(branch)?;
+        Ok((head, s.digest(head)?))
+    }
+
     /// Plan against a replica without modifying it. The coordinator must
     /// compare the full previous cursor before publishing this proposal.
     pub fn propose(&self, request: &WriteRequest, base: Cursor) -> Result<Proposal> {

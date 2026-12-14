@@ -1,6 +1,6 @@
 # Split one table across storage groups
 
-Use `yearwood partition` for a new database whose rows need to live on different groups. A client can update keys on several groups in one transaction. Use [cluster mode](cluster.md) for a single branchable history. The two modes have separate namespaces.
+Use `yearwood partition` for a new database whose rows need to live on different groups. A client can update keys on several groups in one transaction. See [branching and replay](#branch-and-replay-a-whole-partitioned-table) for historical changes. Use [cluster mode](cluster.md) for a single ordered history. The two modes have separate namespaces.
 
 Configure two groups and a directory as in [tenant placement](cluster.md#place-independent-histories-automatically). For this example use `"directory":"east"` and `"placement":["east","west"]`. Give each client its own cache directory. Clients need direct, trusted access to the configured etcd groups.
 
@@ -26,6 +26,25 @@ The client copies and checks immutable payloads, then changes the home only if t
 
 The Rust planner validates the entire request locally. It broadcasts schema commands and routes put and delete by the first eight SHA-256 bytes of the key, interpreted as a big-endian integer modulo the partition count. Each affected group stores a content-addressed commit. The client checks the stored payload before asking the directory to publish all new tips, successor references and the transaction receipt in one conditional operation.
 
-A failed comparison or interrupted upload can leave unused payloads. Old copies stay in storage. Plan for that space. If the reply is lost, retry the same transaction. An unavailable directory blocks new work. A lost storage group can prevent recovery of its rows. Back up every group and the directory. This mode stores up to 768 KiB per partition commit in etcd. It supports table commands on branch zero. Existing independent tenant histories, Morrow calls and forks stay outside this transaction protocol.
+A failed comparison or interrupted upload can leave unused payloads. Old copies stay in storage. Plan for that space. If the reply is lost, retry the same transaction. An unavailable directory blocks new work. A lost storage group can prevent recovery of its rows. Back up every group and the directory. This mode stores up to 768 KiB per partition commit in etcd. Separate tenant databases still have independent transaction boundaries.
 
 Run `python3 -B tools/test_partitions.py target/release/yearwood "$(command -v etcd)"` to exercise two three-member groups. The test races competing transfers, loses quorum, checks a historical scan, migrates a partition and recovers with its former group offline.
+
+## Branch and replay a whole partitioned table
+
+Use `pin` to capture a consistent cut of all local histories. Its ID shares the transaction retry namespace. The directory only publishes the pin if every tip and placement still matches. A fork has one public branch ID, even when its local version numbers differ. The following commands continue the accounts example.
+
+```sh
+yearwood partition config.json demo cache '{"op":"pin","id":3}'
+yearwood partition config.json demo cache '{"op":"fork","id":4,"from":3}'
+yearwood partition config.json demo cache '{"op":"head","branch":4}'
+yearwood partition config.json demo cache '{"op":"scan","branch":4,"table":"accounts"}'
+```
+
+For writes on the fork, set `branch` to 4 and `expected` to the array from `head`. Branch zero remains the default. Use `head` for current versions. The tips in `state` track all branches together.
+
+Install a [Morrow function](functions.md) in a transaction. The client sends its definition to every partition. A call or condition can read cells from several tables on the same partition. Equal primary keys always share a partition. Yearwood rejects a cross-partition function input before publishing writes. A transaction can contain local calls on multiple partitions. A failed condition aborts the whole transaction.
+
+Pin the source before and after the commands you want to recompute. Pass the two pin IDs to `start_replay` as `from` and `tip` along with an unused `id` and a replacement function. That ID names the replay branch. Use `{"op":"resume_replay","branch":8,"id":9,"limit":100}` with your branch number. Each new page needs a fresh ID. Retry a lost response with its original ID, even if another client has advanced further.
+
+The coordinator publishes each page and its receipt together. Reads and ordinary writes on the new branch stay blocked until every partition is ready. This prevents a reader seeing half a recalculation. The [test](../tools/test_partitions.py) runs two successive multiplications on two keys, changes the factor from two to three and resumes with a fresh cache. Both amounts change from 40 to 90 on the fork.

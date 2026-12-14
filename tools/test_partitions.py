@@ -20,9 +20,9 @@ def exercise(root, exe, east, west):
     }
     config.write_text(json.dumps(settings))
 
-    def run(data, cache="client", fail=False):
+    def run(data, cache="client", fail=False, name="demo"):
         result = subprocess.run(
-            [exe, "partition", config, "demo", root / cache, json.dumps(data)],
+            [exe, "partition", config, name, root / cache, json.dumps(data)],
             capture_output=True,
             check=False,
             timeout=30,
@@ -35,6 +35,7 @@ def exercise(root, exe, east, west):
             raise RuntimeError(result.stderr)
         return json.loads(result.stdout)
 
+    replay_test(lambda data, **opts: run(data, name="trial", **opts))
     state = run({"op": "create", "count": 2})
     assert [s["home"]["group"] for s in state] == ["west", "east"]
     create = {"op": "create_table", "table": "accounts", "schema": {"columns": {"balance": "integer"}}}
@@ -96,6 +97,56 @@ def exercise(root, exe, east, west):
     assert run(transfer(55, 55, 5))["1"][0] == 7
     assert run({"op": "get", "table": "accounts", "key": "a"})["command"]["values"]["balance"] == 55
     print("Atomic transfers, races, quorum loss, automatic migration and recovery passed")
+
+
+def replay_test(call):
+    call({"op": "create", "count": 2})
+
+    def function(n):
+        return {"op": "function", "name": "price", "source": f"pub pure fn apply(n: Int) -> Int {{ n * {n} }}"}
+
+    def cell(k):
+        return {"table": "orders", "key": k, "column": "amount"}
+
+    def change(k, src):
+        return {"op": "call", "call": {"function": "price", "args": [cell(src)], "target": cell(k)}}
+
+    setup = [{"op": "create_table", "table": "orders", "schema": {"columns": {"amount": "integer"}}}, function(2)]
+    setup.extend({"op": "put", "table": "orders", "key": k, "values": {"amount": 10}} for k in ("a", "d"))
+    call({"op": "transact", "id": 1, "expected": [0, 0], "commands": setup})
+    pin = {"op": "pin", "id": 2}
+    base = call(pin)
+    head = {"op": "head"}
+    scan = {"op": "scan", "table": "orders"}
+    call({"op": "transact", "id": 3, "expected": call(head), "commands": [change("a", "d")]}, fail=True)
+    for i in [3, 4]:
+        call({"op": "transact", "id": i, "expected": call(head), "commands": [change("a", "a"), change("d", "d")]})
+    assert call(pin) == base
+    call({"op": "pin", "id": 5})
+    original = call(scan)
+    assert all(row["amount"] == 40 for row in original["rows"].values())
+    fork = {"op": "fork", "id": 6, "from": 2}
+    assert call(fork) == call(fork, cache="other")
+    call(
+        {
+            "op": "transact",
+            "branch": 6,
+            "id": 7,
+            "expected": call({**head, "branch": 6}),
+            "commands": [change("a", "a")],
+        }
+    )
+    assert call({**scan, "branch": 6})["rows"] == {"a": {"amount": 20}, "d": {"amount": 10}}
+    start = {"op": "start_replay", "id": 8, "from": 2, "tip": 5, "replacement": function(3)}
+    assert not call(start)["ready"]
+    page = {"op": "resume_replay", "id": 9, "branch": 8, "limit": 1}
+    first = call(page)
+    assert not first["ready"] and call(page, cache="restart") == first
+    call({**scan, "branch": 8}, fail=True)
+    assert call({**page, "id": 10}, cache="restart")["ready"]
+    assert call({**scan, "branch": 8}, cache="cold")["rows"] == {"a": {"amount": 90}, "d": {"amount": 90}}
+    assert call(scan) == original
+    print("Partitioned fork, replay, retries, pinned scans and isolation passed")
 
 
 def main():
