@@ -2,7 +2,7 @@
 
 A branch shares every earlier decision through one version. A booking changes the number sold for a show and the number owned by that buyer at that show. A declined request keeps its receipt and leaves both counts alone.
 
-The [Rust API](../src/relational/mod.rs) offers a small in-memory model and a persistent SQLite adapter. Both use the same Rust transaction planner. The SQLite adapter commits the records, row indexes, branch head and a SHA-256 digest together. A record carries a checksum so a historical read can reject damaged data. Opening a file checks the format and tail. It does not scan every row.
+The [Rust API](../src/relational/mod.rs) offers a small in-memory model and a persistent redb adapter. Both use the same Rust transaction planner. The redb adapter commits the records, row indexes, branch head and a SHA-256 digest together. A record carries a checksum so a historical read can reject damaged data. Opening a file checks the format and tail. It does not scan every row.
 
 - Branch zero starts empty at version zero. Each command creates a global version. A fork's version is also its new branch ID.
 - A write accepts up to 10,000 commands on one branch. The whole batch succeeds or fails together. A later command can use earlier rows in that batch. Historical reads can inspect each command after commit.
@@ -11,7 +11,7 @@ The [Rust API](../src/relational/mod.rs) offers a small in-memory model and a pe
 - A rule command records and activates a Morrow source file on its branch. The default is [fixed.mr](../fixed.mr). The function reads owned seats, group size and free seats. It returns 0 for a sale, 1 for a full show or 2 for a buyer limit. Rust rejects overselling even if the rule approves it. Invalid inputs and VM errors abort the batch.
 - Replay creates a fork, installs one replacement rule and applies up to 9,999 source commands in order. It skips source rule changes, batch receipts and fork markers. Reads use recorded decisions without executing Morrow.
 
-The [adapter](../src/relational/sqlite.rs) indexes each changed row by branch, key and version. A fork writes a parent reference and metadata. No show, buyer, booking or index entries from the parent need copying. An inherited row can require a lookup per ancestor branch. Deep forks cost more to read.
+The [adapter](../src/relational/disk.rs) indexes each changed row by branch, key and version. A fork writes a parent reference and metadata. No show, buyer, booking or index entries from the parent need copying. An inherited row can require a lookup per ancestor branch. Deep forks cost more to read.
 
 Use synthetic labels. Earlier names and rule sources stay in history. You can also [define your own tables](tables.md). Each file has one writer at a time and no access controls.
 
@@ -49,9 +49,9 @@ The [local service](service.md) accepts these same JSON requests over a loopback
 "$yw" verify "$work/copy.db"
 ```
 
-Export pins a read snapshot and checks the record checksums and commit digests. The archive carries the runtime identity, default rule and ordered commands with their recorded effects. It omits SQLite pages. A long export can delay checkpointing while writers grow the write-ahead log.
+Export pins a read snapshot and checks the record checksums and commit digests. The archive carries the runtime identity, default rule and ordered commands with their recorded effects. It omits storage pages. A long export can delay page reuse while writers append records.
 
-Restore rebuilds the indexes in a private directory on the destination filesystem. It verifies the history and branch heads before publishing a new file via a hard link. Existing destinations and SQLite sidecars stop publication. A filesystem must support hard links.
+Restore rebuilds the indexes in a private directory on the destination filesystem. It verifies the history and branch heads before publishing a new file via a hard link. Existing destinations and legacy SQLite sidecars stop publication. A filesystem must support hard links.
 
 `verify` also checks every derived row pointer. It can take much longer than opening the database. Neither restore nor verification runs Morrow. A digest detects accidental changes. Get archives from a trusted source, since someone who can rewrite a whole archive can also recompute its digests.
 

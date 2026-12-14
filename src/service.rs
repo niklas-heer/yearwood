@@ -65,9 +65,9 @@ type Job = (String, SyncSender<Value>);
 /// Serve the database at `path` on a loopback `address` until the process ends.
 /// Prints the bound address on stdout once the database has opened.
 pub fn serve(path: &Path, address: &str) -> Result<()> {
-    serve_with(path, address, || Ok(()))
+    serve_with(Database::open(path)?, address, || Ok(()))
 }
-fn serve_with(path: &Path, address: &str, start: impl FnOnce() -> Result<()>) -> Result<()> {
+fn serve_with(db: Database, address: &str, start: impl FnOnce() -> Result<()>) -> Result<()> {
     let addresses: Vec<_> = address
         .to_socket_addrs()
         .with_context(|| format!("resolve {address}"))?
@@ -77,7 +77,7 @@ fn serve_with(path: &Path, address: &str, start: impl FnOnce() -> Result<()>) ->
         "{address} is not a loopback address; the service only listens locally"
     );
     let listener = TcpListener::bind(&addresses[..]).with_context(|| format!("bind {address}"))?;
-    let jobs = start_worker(path)?;
+    let jobs = start_worker(db)?;
     start()?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}", listener.local_addr()?)?;
@@ -112,54 +112,24 @@ fn serve_with(path: &Path, address: &str, start: impl FnOnce() -> Result<()>) ->
     Ok(())
 }
 
-/// Start the thread that owns the database. `Database` need not be `Send`,
-/// so the worker opens it itself and reports whether the first open worked.
-fn start_worker(path: &Path) -> Result<SyncSender<Job>> {
+fn start_worker(mut db: Database) -> Result<SyncSender<Job>> {
     let (jobs, queue) = mpsc::sync_channel::<Job>(QUEUE);
-    let (ready, opened) = mpsc::channel();
-    let owned = path.to_owned();
     thread::Builder::new()
         .name("yearwood-database".into())
         .spawn(move || {
-            let path = owned;
-            let mut db = None;
-            let first = Database::open(&path).map(|opened| db = Some(opened));
-            let failed = first.is_err();
-            let _ = ready.send(first);
-            if failed {
-                return;
-            }
             for (line, answer) in queue {
-                let result = catch_unwind(AssertUnwindSafe(|| run(&path, &mut db, &line)))
+                let result = catch_unwind(AssertUnwindSafe(|| crate::dispatch(&mut db, &line)))
                     .unwrap_or_else(|panic| {
                         Err(anyhow!("database worker panicked: {}", text(&*panic)))
                     });
                 let reply = match result {
-                    Ok(value) => json!({ "ok": value }),
+                    Ok(value) => json!({"ok":value}),
                     Err(e) => error(format!("{e:#}")),
                 };
                 let _ = answer.send(reply);
             }
-        })
-        .context("start database worker")?;
-    opened
-        .recv()
-        .context("database worker stopped before opening")?
-        .with_context(|| format!("open {}", path.display()))?;
+        })?;
     Ok(jobs)
-}
-
-/// Run one request. The database is taken out of `db` while it runs and put
-/// back only on success, so an error or panic drops it and the next request
-/// reopens it from disk.
-fn run(path: &Path, db: &mut Option<Database>, line: &str) -> Result<Value> {
-    let mut current = match db.take() {
-        Some(current) => current,
-        None => Database::open(path).context("reopen database")?,
-    };
-    let value = crate::dispatch(&mut current, line)?;
-    *db = Some(current);
-    Ok(value)
 }
 
 fn connection(stream: TcpStream, jobs: &SyncSender<Job>, updates: &Updates) -> io::Result<()> {
@@ -270,15 +240,17 @@ impl Drop for Slot {
 /// Each reconnect resumes from the local committed digest.
 pub fn follow(path: &Path, address: &str, source: SocketAddr) -> Result<()> {
     ensure!(source.ip().is_loopback(), "source must be on loopback");
-    Database::open(path)?.replica_cursor()?;
-    let local = path.to_owned();
+    let local = Database::open(path)?;
+    local.replica_cursor()?;
     // Only start pulling after the listener binds and the database opens.
-    serve_with(path, address, move || {
+    serve_with(local.clone(), address, move || {
         thread::Builder::new()
             .name("yearwood-follower".into())
             .spawn(move || {
                 loop {
-                    let result = catch_unwind(|| follow_connection(&local, source));
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        follow_connection(local.clone(), source)
+                    }));
                     match result {
                         Ok(Err(e)) => eprintln!("replication paused: {e:#}"),
                         Err(_) => eprintln!("replication worker panicked"),
@@ -322,8 +294,7 @@ impl Peer {
     }
 }
 
-fn follow_connection(path: &Path, source: SocketAddr) -> Result<()> {
-    let mut replica = Database::open(path)?;
+fn follow_connection(mut replica: Database, source: SocketAddr) -> Result<()> {
     let mut peer = Peer::connect(source, IDLE)?;
     loop {
         let request = json!({"op":"changes","after":replica.replica_cursor()?});

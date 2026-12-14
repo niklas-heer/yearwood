@@ -1,4 +1,4 @@
-#![cfg(feature = "sqlite")]
+#![cfg(feature = "disk")]
 //! Compare visible rows with a copy-on-fork model that knows nothing about
 //! the database's indexes or Morrow. A seed and step identify each action.
 use anyhow::Result;

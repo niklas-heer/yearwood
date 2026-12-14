@@ -6,9 +6,9 @@ use yearwood::{
     storage::Log,
 };
 
-#[cfg(feature = "sqlite")]
+#[cfg(feature = "disk")]
 mod service;
-#[cfg(feature = "sqlite")]
+#[cfg(feature = "disk")]
 fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serde_json::Value> {
     use serde_json::to_value;
     use yearwood::relational::{Command, Version};
@@ -107,32 +107,32 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     const USAGE: &str =
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
-    #[cfg(feature = "sqlite")]
+    #[cfg(feature = "disk")]
     let usage = format!(
-        "{USAGE}\nyearwood to-sqlite LOG NEW_DB | to-log DB NEW_LOG\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON"
+        "{USAGE}\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON"
     );
-    #[cfg(not(feature = "sqlite"))]
+    #[cfg(not(feature = "disk"))]
     let usage = USAGE;
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
         println!("Yearwood · The database you won't outgrow.\n{usage}");
         return Ok(());
     }
     match args.as_slice() {
-        #[cfg(feature = "sqlite")]
+        #[cfg(feature = "disk")]
         [cmd, writer, a, b, input] if cmd == "commit" => {
             let peers = [writer.parse()?, a.parse()?, b.parse()?];
             println!("{}", service::commit(peers, serde_json::from_str(input)?)?);
             Ok(())
         }
-        #[cfg(feature = "sqlite")]
+        #[cfg(feature = "disk")]
         [cmd, path, address, source] if cmd == "follow" => {
             service::follow(Path::new(path), address, source.parse()?)
         }
-        #[cfg(feature = "sqlite")]
+        #[cfg(feature = "disk")]
         [cmd, path] if cmd == "replica" => {
             yearwood::relational::Database::create_replica(Path::new(path))
         }
-        #[cfg(feature = "sqlite")]
+        #[cfg(feature = "disk")]
         [cmd, path, dest] if cmd == "sync" => {
             use yearwood::relational::Database;
             let source = Database::open(Path::new(path))?;
@@ -140,7 +140,7 @@ fn main() -> Result<()> {
             println!("{}", source.sync(&mut replica)?);
             Ok(())
         }
-        #[cfg(feature = "sqlite")]
+        #[cfg(feature = "disk")]
         [cmd, rest @ ..] if cmd == "s3" => {
             let status = std::process::Command::new("uv")
                 .args([
@@ -160,30 +160,30 @@ fn main() -> Result<()> {
             ensure!(status.success(), "S3 transport failed");
             Ok(())
         }
-        #[cfg(feature = "sqlite")]
+        #[cfg(feature = "disk")]
         [cmd, path] if cmd == "verify" => {
             yearwood::relational::Database::open(Path::new(path))?.verify()
         }
-        #[cfg(feature = "sqlite")]
+        #[cfg(feature = "disk")]
         [cmd, path, dest] if cmd == "export" => {
             yearwood::relational::Database::open(Path::new(path))?.export(Path::new(dest))
         }
-        #[cfg(feature = "sqlite")]
+        #[cfg(feature = "disk")]
         [cmd, path, dest] if cmd == "restore" => {
             yearwood::relational::Database::restore(Path::new(path), Path::new(dest))
         }
-        #[cfg(feature = "sqlite")]
+        #[cfg(feature = "disk")]
         [cmd, path] if cmd == "init" => {
             yearwood::relational::Database::create(Path::new(path))?;
             Ok(())
         }
-        #[cfg(feature = "sqlite")]
+        #[cfg(feature = "disk")]
         [cmd, path, input] if cmd == "run" => {
             let mut db = yearwood::relational::Database::open(Path::new(path))?;
             println!("{}", dispatch(&mut db, input)?);
             Ok(())
         }
-        #[cfg(feature = "sqlite")]
+        #[cfg(feature = "disk")]
         [cmd, path, address] if cmd == "serve" => service::serve(Path::new(path), address),
         [cmd, path] if cmd == "demo" => demo(Path::new(path), 915),
         [cmd, path, seed] if cmd == "demo" => demo(Path::new(path), seed.parse()?),
@@ -203,14 +203,6 @@ fn main() -> Result<()> {
         [cmd] if cmd == "exhaustive" => exhaustive(),
         [cmd, n] if cmd == "sweep" => sweep(n.parse()?),
 
-        #[cfg(feature = "sqlite")]
-        [cmd, src, dest] if cmd == "to-sqlite" => {
-            yearwood::paged::to_sqlite(Path::new(src), Path::new(dest))
-        }
-        #[cfg(feature = "sqlite")]
-        [cmd, src, dest] if cmd == "to-log" => {
-            yearwood::paged::to_log(Path::new(src), Path::new(dest))
-        }
         _ => bail!("{usage}"),
     }
 }

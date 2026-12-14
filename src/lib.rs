@@ -44,8 +44,6 @@ pub enum Decision {
     Limit,
 }
 
-#[cfg(feature = "sqlite")]
-pub mod paged;
 pub mod relational;
 pub mod simulation;
 pub mod storage;

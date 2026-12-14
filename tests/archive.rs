@@ -1,4 +1,4 @@
-#![cfg(feature = "sqlite")]
+#![cfg(feature = "disk")]
 use anyhow::Result;
 use std::fs;
 use yearwood::relational::{Command::*, Database, ORIGINAL};
@@ -53,13 +53,31 @@ fn restore_rebuilds_every_branch_and_index() -> Result<()> {
     assert_eq!(fs::read(path("archive"))?, fs::read(path("again"))?);
     assert!(Database::restore(&path("archive"), &path("copy")).is_err());
     assert_eq!(copy.fork(4)?, tip + 1);
-    let conn = rusqlite::Connection::open(path("source"))?;
-    conn.execute("UPDATE heads SET tip=3 WHERE b=0", [])?;
-    assert!(db.verify().is_err());
-    conn.execute("UPDATE heads SET tip=4 WHERE b=0", [])?;
-    conn.execute("DELETE FROM changes WHERE v=3", [])?;
-    assert!(db.verify().is_err());
-    conn.execute("UPDATE commits SET digest=zeroblob(32) WHERE tip=4", [])?;
+    drop(db);
+    let corrupt = |step| -> Result<()> {
+        let raw = redb::Database::open(path("source"))?;
+        let tx = raw.begin_write()?;
+        tx.open_table(redb::TableDefinition::<i64, i64>::new("heads"))?
+            .insert(0, if step == 0 { 3 } else { 4 })?;
+        if step == 1 {
+            tx.open_table(redb::TableDefinition::<(i64, u8, u64, i64), ()>::new(
+                "changes",
+            ))?
+            .remove((0, 6, u64::MAX, 3))?;
+        }
+        if step == 2 {
+            tx.open_table(redb::TableDefinition::<i64, [u8; 32]>::new("commits"))?
+                .insert(4, [0; 32])?;
+        }
+        tx.commit()?;
+        Ok(())
+    };
+    for step in 0..2 {
+        corrupt(step)?;
+        assert!(Database::open(&path("source"))?.verify().is_err());
+    }
+    corrupt(2)?;
+    let db = Database::open(&path("source"))?;
     assert!(db.export(&path("bad")).is_err());
     assert!(!path("bad").exists());
     Ok(())
@@ -139,11 +157,11 @@ fn replica_resumes_at_commit_boundaries_and_refuses_divergence() -> Result<()> {
         }],
     )?;
     let b = source.replay(2, 3, ORIGINAL)?;
-    let conn = rusqlite::Connection::open(path("replica"))?;
-    conn.execute_batch("CREATE TRIGGER stop BEFORE INSERT ON facts WHEN NEW.v=6 BEGIN SELECT RAISE(ABORT,'interrupted'); END;")?;
-    assert!(source.sync(&mut replica).is_err());
+    replica.apply_commit(source.next_commit(replica.replica_cursor()?)?.unwrap())?;
+    let mut bad = serde_json::to_value(source.next_commit(replica.replica_cursor()?)?.unwrap())?;
+    bad["digest"] = serde_json::json!(vec![0; 32]);
+    assert!(replica.apply_commit(serde_json::from_value(bad)?).is_err());
     drop(replica);
-    conn.execute_batch("DROP TRIGGER stop")?;
     let mut replica = Database::open(&path("replica"))?;
     assert_eq!(replica.head(0)?, 3);
     assert!(replica.at(b).is_err());

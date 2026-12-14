@@ -9,26 +9,22 @@ repository = "https://github.com/niklas-heer/yearwood"
 publish = false
 
 [features]
-default = ["sqlite"]
-sqlite = ["dep:rusqlite", "dep:tempfile", "dep:sha2"]
-
-[[example]]
-name = "milestone"
-required-features = ["sqlite"]
+default = ["disk"]
+disk = ["dep:redb", "dep:tempfile", "dep:sha2"]
 
 [[example]]
 name = "relational"
-required-features = ["sqlite"]
+required-features = ["disk"]
 
 [[example]]
 name = "tables"
-required-features = ["sqlite"]
+required-features = ["disk"]
 
 [dependencies]
 anyhow = "1"
 crc32fast = "1"
 morrow-lang = { version = "=1.1.0", default-features = false, features = ["compiler"] }
-rusqlite = { version = "=0.41.1", features = ["bundled"], optional = true }
+redb = { version = "=5.0.1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11", optional = true }

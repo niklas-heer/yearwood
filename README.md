@@ -44,28 +44,11 @@ With seed 915 the first six requests let one buyer take all three seats. Version
 
 The demo refuses to overwrite a file. The native log records both rules, every request and its result, including declined sales. Reads reconstruct state from recorded results. The native reader builds an in-memory index proportional to the history.
 
-## Where SQLite fits
+## Storage and migration
 
-The demo uses the native log. The [paged store](src/paged.rs) uses bundled SQLite for transactions, block lookup and branch heads. It stores a four-byte seat count alongside each receipt. Startup checks the last block and reads older blocks on demand. See the [Linux scale experiment](docs/scaling.md) for a reproducible workload and memory limits.
+The default build uses [redb](https://github.com/cberner/redb) for durable transactions in one local file. One process owns the file. Clone the Rust handle for multiple threads or use the [service](docs/service.md) for multiple clients. The three-seat demo keeps its independent native log. Build it alone with `cargo build --locked --no-default-features`.
 
-The SQLite feature is on by default and needs a C compiler. Use `cargo build --locked --no-default-features` for the native log alone. Both formats are experimental.
-
-[SQLite WAL](https://sqlite.org/wal.html) permits one writer at a time per file. Processes sharing the WAL must run on one host. The relational service sends committed records over loopback. Its replicas keep separate files. The original paging benchmark below remains available for comparison.
-
-### Move a history between stores
-
-After running the demo, use the same shell to copy both branches into SQLite and back. The last command builds and runs the native reader without SQLite.
-
-```sh
-cargo run --locked -- to-sqlite "$work/show.yw" "$work/show.db"
-cargo run --locked -- to-log "$work/show.db" "$work/copy.yw"
-cmp "$work/show.yw" "$work/copy.yw"
-cargo run --locked --no-default-features -- inspect "$work/copy.yw" 12
-```
-
-Each transfer creates a new file and checks every version and branch head before making it visible. Import into SQLite reruns the two bundled rules and checks the results. Export to the native log copies recorded decisions. The demo log should come back byte for byte.
-
-Use small, complete histories on a local filesystem that supports hard links. Verification builds the native index in memory. Additional rule revisions and incomplete logs are rejected. This is an offline transfer experiment. It does not keep two live stores synchronized.
+Before upgrading an older SQLite database, [export its history](docs/migration.md) with the matching binary. Yearwood rebuilds the indexes when it restores the archive.
 
 ## Development
 

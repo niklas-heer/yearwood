@@ -90,13 +90,14 @@ def main(exe, db):
                 service(exe, "follow", replicas[0], local, source) as first,
                 service(exe, "follow", replicas[1], local, source) as second,
             ):
-                for addr, replica in zip([first, second], replicas, strict=True):
+                for addr in (first, second):
                     wait_for_copy(addr, tip)
-                    subprocess.run([exe, "verify", replica], check=True)
                 with concurrent.futures.ProcessPoolExecutor(max_workers=8) as pool:
                     measure(pool, [first, second], 100)
                     for addresses in [[first], [first, second], [first, second], [second]]:
                         measure(pool, addresses, 2000)
+        for replica in replicas:
+            subprocess.run([exe, "verify", replica], check=True)
 
 
 if __name__ == "__main__":

@@ -92,21 +92,13 @@ fn sample(db: &mut Database, path: &Path, offset: i64, n: u64) -> Result<()> {
     let now = Instant::now();
     ensure!(db.write(0, &[book(0)])?[0].version == offset + 1);
     println!("oldest_retry_us={}", now.elapsed().as_micros());
-    let wal = || fs::metadata(format!("{}-wal", path.display())).map_or(0, |m| m.len());
-    let before = wal();
+    let size = || fs::metadata(path).map_or(0, |m| m.len());
+    let before = size();
     let now = Instant::now();
     let mut b = db.fork(tip)?;
     let fork = now.elapsed();
-    let after = wal();
-    let audit =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let copied: i64 = audit.query_row(
-        "SELECT coalesce(sum(length(data)),0) FROM changes JOIN facts USING(v) WHERE changes.b=?",
-        [b],
-        |row| row.get(0),
-    )?;
-    ensure!(copied == 0, "unexpected copied rows");
-    drop(audit);
+    let after = size();
+    ensure!(db.head(b)? == b && db.at(b)?.command.is_none());
     let now = Instant::now();
     db.write(
         b,
@@ -116,10 +108,10 @@ fn sample(db: &mut Database, path: &Path, offset: i64, n: u64) -> Result<()> {
         }],
     )?;
     println!(
-        "fork={fork:?} row_bytes_copied={copied} wal_growth={} first_write={:?} first_write_wal_growth={}",
+        "fork={fork:?} fork_records=1 file_growth={} first_write={:?} first_write_file_growth={}",
         after - before,
         now.elapsed(),
-        wal() - after
+        size() - after
     );
     for depth in 1..=1000 {
         if depth > 1 {

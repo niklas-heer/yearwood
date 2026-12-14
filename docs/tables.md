@@ -37,12 +37,12 @@ At version 5, `get` returns `null`. Version 4 still returns the complete record,
 - Use `select` without a filter to list rows in key order by UTF-8 bytes. A filter matches one indexed column by exact value. Each page contains up to `limit` records (1 to 256, default 50). Pass the returned `next` as `after` with the same version and filter. Stop when `next` is null.
 - Schemas and index declarations stay fixed. There are no joins between user tables, range filters or unique secondary indexes. Morrow still runs the ticket rules only.
 
-SQLite stores pointers to row versions for each primary key and indexed value. Reads merge candidate keys from each ancestor up to its fork point, then check the latest visible row. Many edits to the same values can make a short page expensive. The in-memory model scans history. Restore and replication rebuild indexes from the commands. Run `yearwood verify DB` to check every pointer.
+redb stores pointers to row versions for each primary key and indexed value. Reads merge candidate keys from each ancestor up to its fork point, then check the latest visible row. Many edits to the same values can make a short page expensive. The in-memory model scans history. Restore and replication rebuild indexes from the commands. Run `yearwood verify DB` to check every pointer.
 
-The current binary reads older relational files. Upgrade all readers before writing a table. Older binaries cannot decode the new commands.
+Use the [migration guide](migration.md) for older relational files. Upgrade all readers before writing a table. Older binaries cannot decode the new commands.
 
 ## Reproduce the indexed reads
 
 Run `cargo run --locked --release --example tables`. The [example](../examples/tables.rs) inserts 100,000 synthetic tasks in batches of 1,000. It moves one group of 100 tasks on a fork, reopens the file and checks the updated groups. It then reads all 1,000 groups at the original version and checks each returned version in key order. A full verification follows the timed reads.
 
-A local Linux run used a 256 MB memory limit with swap disabled. Inserts took 1.22 seconds. The 1,000 historical queries and their checks took 1.67 seconds. The process peaked at 27,584 KiB RSS. The main database file used 17,838,080 bytes after reopening. This run used a warm filesystem cache and one indexed integer column. It says little about workloads with heavy updates or large text values.
+A pre-migration SQLite run used a 256 MB memory limit with swap disabled. Inserts took 1.22 seconds. The 1,000 historical queries and their checks took 1.67 seconds. The process peaked at 27,584 KiB RSS. The main database file used 17,838,080 bytes after reopening. This run used a warm filesystem cache and one indexed integer column. It says little about workloads with heavy updates or large text values.

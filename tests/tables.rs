@@ -75,7 +75,7 @@ fn typed_batches_read_pending_rows_or_abort() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(feature = "disk")]
 #[test]
 fn historical_indexes_survive_forks_replay_restore_and_replication() -> Result<()> {
     use yearwood::relational::{Database, FIXED};
@@ -157,6 +157,7 @@ fn historical_indexes_survive_forks_replay_restore_and_replication() -> Result<(
     Database::create_replica(&path("replica"))?;
     let mut replica = Database::open(&path("replica"))?;
     db.sync(&mut replica)?;
+    drop(db);
     for copy in [
         replica,
         Database::open(&path("copy"))?,
@@ -169,13 +170,21 @@ fn historical_indexes_survive_forks_replay_restore_and_replication() -> Result<(
         assert_eq!(copy.select(5, "tasks", Some(&open()), "", 10)?, before);
         copy.verify()?;
     }
-    rusqlite::Connection::open(path("shop"))?
-        .execute("DELETE FROM postings WHERE col='done' AND k='z'", [])?;
+    let raw = redb::Database::open(path("shop"))?;
+    let tx = raw.begin_write()?;
+    tx.open_table(redb::TableDefinition::<
+        (i64, &str, &str, &[u8], &str, i64),
+        (),
+    >::new("postings"))?
+        .remove((0, "tasks", "done", b"false".as_slice(), "z", 5))?;
+    tx.commit()?;
+    drop(raw);
+    let db = Database::open(&path("shop"))?;
     assert!(db.verify().is_err());
     Ok(())
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(feature = "disk")]
 #[test]
 fn cli_reads_the_requested_version_and_rolls_back_invalid_batches() -> Result<()> {
     use serde_json::{Value as Json, json};

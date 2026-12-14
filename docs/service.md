@@ -42,7 +42,7 @@ One worker thread owns the database and runs requests one at a time. Each connec
 
 The worker waits for the database to commit before it acknowledges a write. The tests kill the server after three acknowledged forks, restart it and check that the next fork gets ID 4.
 
-If a request fails or panics, the worker drops its database handle and replies with an error. The next request opens the database again from disk, so no half-applied state in memory survives a failed request. If that reopen fails, the request gets an error and the worker tries again on the next one.
+If planning fails or panics, the transaction drops pending changes. A commit error blocks further use of that handle. Restart the service and retry with the same request ID. Stop the service before using file commands on its database.
 
 ## Known limits
 
@@ -69,7 +69,7 @@ yearwood follow reader.db 127.0.0.1:7401 127.0.0.1:7400
 
 The reader only opens its own file. It asks the writer for the next commit after its last version and SHA-256 digest. The writer checks that the digest matches its history. The reader checks the records and the next digest before committing them together. It serves the last committed version while catching up.
 
-When a reader catches up, the writer holds its empty `changes` reply for up to 250 ms. A service write wakes the waiting connection, which checks the log again. The database worker remains free. The timer lets readers notice writes from a separate embedded process.
+When a reader catches up, the writer holds its empty `changes` reply for up to 250 ms. A service write wakes the waiting connection, which checks the log again. The database worker remains free. The timer also lets readers detect closed connections.
 
 After a disconnect it logs the failure and reconnects after one second. A different history stops progress. Compare branch heads before relying on a recent write. The listening address means the service is available, even if the source is offline.
 

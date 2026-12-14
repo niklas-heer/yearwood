@@ -1,4 +1,4 @@
-#![cfg(feature = "sqlite")]
+#![cfg(feature = "disk")]
 
 use anyhow::Result;
 use yearwood::relational::{Command::*, Database, FIXED, WriteRequest};

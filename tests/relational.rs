@@ -48,10 +48,10 @@ fn memory_replays_with_no_sqlite() -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "sqlite")]
+#[cfg(feature = "disk")]
 mod persistent {
     use super::*;
-    use rusqlite::Connection;
+
     use yearwood::relational::Database;
     #[test]
     fn whole_database_forks_cut_off_future_siblings_and_rules() -> Result<()> {
@@ -126,10 +126,19 @@ mod persistent {
             source: "pub pure fn book(owned: Int, quantity: Int, free: Int) -> Int { 0 }".into(),
         };
         assert!(db.write(0, &[always, book(3, 1, 4)]).is_err());
-        let conn = Connection::open(&path)?;
-        conn.execute_batch("CREATE TRIGGER stop BEFORE UPDATE ON heads BEGIN SELECT RAISE(ABORT,'disk fault'); END;")?;
-        assert!(db.write(0, &[book(1, 1, 1), book(2, 2, 1)]).is_err());
-        conn.execute_batch("DROP TRIGGER stop")?;
+        // A bad received digest aborts after row and index insertion.
+        let replica_path = dir.path().join("replica");
+        Database::create_replica(&replica_path)?;
+        let mut replica = Database::open(&replica_path)?;
+        let mut commit = serde_json::to_value(db.next_commit(replica.replica_cursor()?)?.unwrap())?;
+        commit["digest"] = serde_json::json!([0, 1, 2, 3].repeat(8));
+        assert!(
+            replica
+                .apply_commit(serde_json::from_value(commit)?)
+                .is_err()
+        );
+        assert_eq!(replica.head(0)?, 0);
+        replica.verify()?;
         drop(db);
         let mut db = Database::open(&path)?;
         assert_eq!(db.head(0)?, 4);
@@ -141,7 +150,14 @@ mod persistent {
         let mut db = Database::open(&path)?;
         assert_eq!(db.write(0, &[request])?, reply);
         assert_eq!(db.head(0)?, 5);
-        conn.execute("UPDATE facts SET data=zeroblob(length(data)) WHERE v=1", [])?;
+        drop(db);
+        let raw = redb::Database::open(&path)?;
+        let tx = raw.begin_write()?;
+        tx.open_table(redb::TableDefinition::<i64, &[u8]>::new("facts"))?
+            .insert(1, &[0_u8; 32][..])?;
+        tx.commit()?;
+        drop(raw);
+        let db = Database::open(&path)?;
         assert!(db.view(5, 1, 1).is_err());
         assert!(db.scan(|_| Ok(())).is_err());
         Ok(())
@@ -158,10 +174,9 @@ mod persistent {
         let mut outcomes = std::thread::scope(|s| {
             let workers = [1, 2].map(|buyer| {
                 s.spawn({
-                    let path = &path;
+                    let mut db = db.clone();
                     let barrier = &barrier;
                     move || -> Result<_> {
-                        let mut db = Database::open(path)?;
                         barrier.wait();
                         Ok(db.write(0, &[book(buyer.into(), buyer, 1)])?[0]
                             .outcome

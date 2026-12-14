@@ -1,0 +1,430 @@
+//! One redb transaction publishes the log, all indexes and the commit cursor.
+use super::tables::Selection;
+use super::*;
+use redb::{
+    ReadOnlyTable, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    WriteTransaction,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+mod archive;
+mod codec;
+pub use archive::{Commit, Cursor};
+use codec::*;
+
+type Change = (i64, u8, u64, i64);
+type Posting<'a> = (i64, &'a str, &'a str, &'a [u8], &'a str, i64);
+const META: TableDefinition<&str, &str> = TableDefinition::new("yearwood");
+const FACTS: TableDefinition<i64, &[u8]> = TableDefinition::new("facts");
+const CHANGES: TableDefinition<Change, ()> = TableDefinition::new("changes");
+const POSTINGS: TableDefinition<Posting, ()> = TableDefinition::new("postings");
+const COMMITS: TableDefinition<i64, [u8; 32]> = TableDefinition::new("commits");
+const HEADS: TableDefinition<i64, i64> = TableDefinition::new("heads");
+
+struct Snapshot {
+    facts: ReadOnlyTable<i64, &'static [u8]>,
+    changes: ReadOnlyTable<Change, ()>,
+    postings: ReadOnlyTable<Posting<'static>, ()>,
+    commits: ReadOnlyTable<i64, [u8; 32]>,
+    heads: ReadOnlyTable<i64, i64>,
+    replica: bool,
+}
+impl Snapshot {
+    fn cursor(&self) -> Result<Cursor> {
+        let (v, d) = self.commits.last()?.context("missing genesis")?;
+        Ok((v.value(), d.value()))
+    }
+    fn digest(&self, v: i64) -> Result<[u8; 32]> {
+        Ok(self
+            .commits
+            .get(v)?
+            .with_context(|| format!("history diverged at {v}: no matching commit boundary"))?
+            .value())
+    }
+    fn head(&self, b: i64) -> Result<i64> {
+        let v = self.heads.get(b)?.context("unknown branch")?.value();
+        ensure!(
+            if v == 0 {
+                b == 0
+            } else {
+                self.record(v)?.branch == b
+            },
+            "bad branch head"
+        );
+        Ok(v)
+    }
+}
+impl History for Snapshot {
+    fn record(&self, v: i64) -> Result<Record> {
+        decode(v, self.facts.get(v)?.context("unknown version")?.value())
+    }
+    fn highest_root_request(&self) -> Result<Option<u64>> {
+        Ok(self
+            .changes
+            .range((0, 6, 0, 0)..=(0, 6, u64::MAX, i64::MAX))?
+            .next_back()
+            .transpose()?
+            .map(|(k, _)| k.value().2))
+    }
+    fn local(&self, b: i64, cutoff: i64, key: Key) -> Result<Option<Record>> {
+        let (kind, id) = key_parts(key);
+        let Some((k, _)) = self
+            .changes
+            .range((b, kind, id, 0)..=(b, kind, id, cutoff))?
+            .next_back()
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        let record = self.record(k.value().3)?;
+        let mut found = false;
+        record.keys(|k| found |= k == key);
+        ensure!(found && record.branch == b, "bad row index");
+        Ok(Some(record))
+    }
+}
+
+impl TableHistory for Snapshot {
+    fn local_row(&self, b: i64, v: i64, t: &str, k: &str) -> Result<Option<Record>> {
+        let start = (b, t, "", &[][..], k, 0);
+        let end = (b, t, "", &[][..], k, v);
+        let Some((p, _)) = self.postings.range(start..=end)?.next_back().transpose()? else {
+            return Ok(None);
+        };
+        let record = self.record(p.value().5)?;
+        ensure!(
+            record.branch == b && record.row_address() == Some((t, k)),
+            "bad primary index"
+        );
+        Ok(Some(record))
+    }
+    fn candidates(&self, b: i64, v: i64, q: &Selection<'_>, after: &str) -> Result<Vec<String>> {
+        let (col, val) = match q.filter {
+            Some(f) => (f.column.as_str(), serde_json::to_vec(&f.value)?),
+            None => ("", vec![]),
+        };
+        let start = (b, q.table, col, val.as_slice(), after, i64::MAX);
+        let mut keys = vec![];
+        for entry in self.postings.range(start..)? {
+            let (p, _) = entry?;
+            let (branch, table, c, value, k, version) = p.value();
+            if (branch, table, c, value) != (b, q.table, col, val.as_slice()) {
+                break;
+            }
+            if version <= v && k > after && keys.last().is_none_or(|last| last != k) {
+                keys.push(k.to_owned());
+                if keys.len() == q.count {
+                    break;
+                }
+            }
+        }
+        Ok(keys)
+    }
+}
+
+// Use the same projection when applying local commands, receiving a commit,
+// restoring an archive or checking the indexes against the log.
+fn project(
+    snapshot: &Snapshot,
+    records: &[Record],
+    mut change: impl FnMut(Change) -> Result<()>,
+    mut post: impl FnMut(Posting<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut schemas = HashMap::new();
+    for r in records {
+        let mut result = Ok(());
+        r.keys(|key| {
+            let (kind, id) = key_parts(key);
+            if result.is_ok() {
+                result = change((r.branch, kind, id, r.version));
+            }
+        });
+        result?;
+        if let Some((table, key)) = r.row_address() {
+            post((r.branch, table, "", &[], key, r.version))?;
+            if let Some(Command::CreateTable { schema, .. }) = &r.command {
+                schemas.insert(table, schema.clone());
+            }
+            if let Some(Command::Put { values, .. }) = &r.command {
+                let schema = match schemas.entry(table) {
+                    std::collections::hash_map::Entry::Vacant(slot) => slot
+                        .insert(Lineage::default().schema(snapshot, records[0].parent, table)?),
+                    std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+                };
+                for col in &schema.indexes {
+                    let bytes =
+                        serde_json::to_vec(values.get(col).context("missing indexed column")?)?;
+                    post((r.branch, table, col, &bytes, key, r.version))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append(tx: &WriteTransaction, snap: &Snapshot, records: &[Record]) -> Result<Cursor> {
+    let (last, previous) = snap.cursor()?;
+    let Some(tip) = records.last() else {
+        return Ok((last, previous));
+    };
+    let mut facts = tx.open_table(FACTS)?;
+    let mut hash = Sha256::new().chain_update(previous);
+    let mut data = Vec::new();
+    for r in records {
+        let bytes = encode(r)?;
+        hash_record(&mut hash, r, &bytes)?;
+        data.clear();
+        data.extend(r.branch.to_le_bytes());
+        data.extend(r.parent.to_le_bytes());
+        data.extend(checksum(r.version, r.branch, r.parent, &bytes).to_le_bytes());
+        data.extend(bytes);
+        ensure!(
+            facts.insert(r.version, data.as_slice())?.is_none(),
+            "overwriting history"
+        );
+    }
+    let mut changes = tx.open_table(CHANGES)?;
+    let mut postings = tx.open_table(POSTINGS)?;
+    project(
+        snap,
+        records,
+        |key| {
+            changes.insert(key, ())?;
+            Ok(())
+        },
+        |key| {
+            postings.insert(key, ())?;
+            Ok(())
+        },
+    )?;
+    let digest: [u8; 32] = hash.finalize().into();
+    tx.open_table(COMMITS)?.insert(tip.version, digest)?;
+    tx.open_table(HEADS)?.insert(tip.branch, tip.version)?;
+    Ok((tip.version, digest))
+}
+/// One retry identity per branch, independent of individual booking IDs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteRequest {
+    pub branch: Version,
+    pub expected: Version,
+    pub id: u64,
+    pub commands: Vec<Command>,
+}
+
+/// Clone the handle to share one open database across threads.
+#[derive(Clone)]
+pub struct Database {
+    engine: Arc<redb::Database>,
+    uncertain: Arc<AtomicBool>,
+}
+impl Database {
+    fn builder() -> redb::Builder {
+        let mut b = redb::Database::builder();
+        b.set_cache_size(32 * 1024 * 1024);
+        b
+    }
+    fn initialize(path: &Path, role: &str) -> Result<()> {
+        File::create_new(path)?;
+        let db = Self::builder().create(path)?;
+        let tx = db.begin_write()?;
+        tx.open_table(META)?.insert("format", FORMAT)?;
+        tx.open_table(META)?.insert("role", role)?;
+        tx.open_table(FACTS)?;
+        tx.open_table(CHANGES)?;
+        tx.open_table(POSTINGS)?;
+        tx.open_table(COMMITS)?.insert(0, genesis())?;
+        tx.open_table(HEADS)?.insert(0, 0)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn create(path: &Path) -> Result<Self> {
+        archive::publish(path, |temp| Self::initialize(temp, "writer"))?;
+        Self::open(path)
+    }
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Self {
+            engine: Arc::new(Self::builder().open(path)?),
+            uncertain: Arc::default(),
+        };
+        let snapshot = db.snapshot()?;
+        let (last, _) = snapshot.cursor()?;
+        ensure!(
+            snapshot.digest(0)? == genesis()
+                && last == snapshot.facts.last()?.map_or(0, |(v, _)| v.value()),
+            "missing tail"
+        );
+        if last > 0 {
+            ensure!(
+                snapshot.head(snapshot.record(last)?.branch)? == last,
+                "tail mismatch"
+            );
+        }
+        Ok(db)
+    }
+    fn snapshot(&self) -> Result<Snapshot> {
+        ensure!(
+            !self.uncertain.load(Ordering::Acquire),
+            "reopen after uncertain commit"
+        );
+        let tx = self.engine.begin_read()?;
+        let meta = tx.open_table(META)?;
+        ensure!(
+            meta.get("format")?.context("missing format")?.value() == FORMAT,
+            "unknown format"
+        );
+        let replica = match meta.get("role")?.context("missing role")?.value() {
+            "writer" => false,
+            "replica" => true,
+            _ => anyhow::bail!("unknown role"),
+        };
+        Ok(Snapshot {
+            facts: tx.open_table(FACTS)?,
+            changes: tx.open_table(CHANGES)?,
+            postings: tx.open_table(POSTINGS)?,
+            heads: tx.open_table(HEADS)?,
+            commits: tx.open_table(COMMITS)?,
+            replica,
+        })
+    }
+    fn transaction<T>(
+        &self,
+        apply: impl FnOnce(&Snapshot, &WriteTransaction) -> Result<T>,
+    ) -> Result<T> {
+        let tx = self.engine.begin_write()?;
+        let snapshot = self.snapshot()?;
+        let result = apply(&snapshot, &tx)?;
+        drop(snapshot);
+        if let Err(e) = tx.commit() {
+            self.uncertain.store(true, Ordering::Release);
+            return Err(e.into());
+        }
+        Ok(result)
+    }
+    pub fn head(&self, b: i64) -> Result<i64> {
+        self.snapshot()?.head(b)
+    }
+    pub fn at(&self, v: i64) -> Result<Record> {
+        self.snapshot()?.record(v)
+    }
+    pub fn view(&self, v: i64, show: u32, buyer: u32) -> Result<View> {
+        Batch::new(&self.snapshot()?, v, 0, 0).view(show, buyer)
+    }
+    pub fn receipt(&self, v: i64, id: u64) -> Result<Option<Record>> {
+        Lineage::default().lookup(&self.snapshot()?, v, Key::Request(id))
+    }
+    pub fn scan(&self, mut visit: impl FnMut(Record) -> Result<()>) -> Result<()> {
+        let snap = self.snapshot()?;
+        for (i, entry) in snap.facts.iter()?.enumerate() {
+            let (v, data) = entry?;
+            ensure!(v.value() == i as i64 + 1, "gap in history");
+            visit(decode(v.value(), data.value())?)?;
+        }
+        Ok(())
+    }
+    pub fn schema(&self, v: i64, t: &str) -> Result<Schema> {
+        Lineage::default().schema(&self.snapshot()?, v, t)
+    }
+    pub fn get(&self, v: i64, t: &str, k: &str) -> Result<Option<Record>> {
+        tables::get(&self.snapshot()?, v, t, k)
+    }
+    pub fn select(
+        &self,
+        v: i64,
+        t: &str,
+        f: Option<&Filter>,
+        after: &str,
+        limit: usize,
+    ) -> Result<Page> {
+        tables::select(&self.snapshot()?, v, t, f, after, limit)
+    }
+    fn commit(
+        &mut self,
+        branch: Option<Version>,
+        from: Version,
+        commands: &[Command],
+    ) -> Result<(Version, Vec<Record>)> {
+        self.transaction(|tx, write| {
+            ensure!(!tx.replica, "read-only replica");
+            let (last, _) = tx.cursor()?;
+            let base = match branch {
+                Some(b) => tx.head(b)?,
+                None => from,
+            };
+            let (changes, replies) = plan(tx, last, base, branch, commands)?;
+            append(write, tx, &changes)?;
+            Ok((branch.unwrap_or(last + 1), replies))
+        })
+    }
+
+    /// Check the branch head and append a durable receipt in the same transaction.
+    /// A matching retry returns its original commit even if the head has moved.
+    pub fn write_once(&mut self, request: &WriteRequest) -> Result<Cursor> {
+        let WriteRequest {
+            branch,
+            expected,
+            id,
+            ref commands,
+        } = *request;
+        ensure!(
+            (1..=MAX_BATCH).contains(&commands.len()),
+            "invalid batch size"
+        );
+        let mut hash = Sha256::new();
+        for cmd in commands {
+            let bytes = serde_json::to_vec(cmd)?;
+            hash.update(u64::try_from(bytes.len())?.to_le_bytes());
+            hash.update(bytes);
+        }
+        let receipt = Command::WriteReceipt {
+            id,
+            expected,
+            hash: hash.finalize().into(),
+        };
+        self.transaction(|tx, write| {
+            ensure!(!tx.replica, "read-only replica");
+            let base = tx.head(branch)?;
+            if let Some(old) = tx.local(branch, base, Key::Write(id))? {
+                ensure!(old.command == Some(receipt), "write ID conflict");
+                return Ok((old.version, tx.digest(old.version)?));
+            }
+            ensure!(base == expected, "expected head {expected}, found {base}");
+            let (last, _) = tx.cursor()?;
+            let (mut changes, _) = plan(tx, last, base, Some(branch), commands)?;
+            // A batch consisting entirely of booking retries has no new
+            // application records. Its receipt still advances this branch.
+            let version = changes
+                .last()
+                .map_or(last, |r| r.version)
+                .checked_add(1)
+                .context("version overflow")?;
+            changes.push(Record {
+                version,
+                branch,
+                parent: changes.last().map_or(base, |r| r.version),
+                command: Some(receipt),
+                outcome: None,
+            });
+            append(write, tx, &changes)
+        })
+    }
+
+    pub fn write(&mut self, branch: Version, commands: &[Command]) -> Result<Vec<Record>> {
+        Ok(self.commit(Some(branch), 0, commands)?.1)
+    }
+    pub fn fork(&mut self, base: Version) -> Result<Version> {
+        Ok(self.commit(None, base, &[])?.0)
+    }
+    pub fn replay(&mut self, base: Version, tip: Version, source: &str) -> Result<Version> {
+        let commands = replay(&self.snapshot()?, base, tip, source)?;
+        Ok(self.commit(None, base, &commands)?.0)
+    }
+}

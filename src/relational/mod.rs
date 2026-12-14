@@ -1,14 +1,14 @@
-//! Versioned user tables and ticket relations. Only the storage adapter knows SQL.
+//! Versioned user tables and ticket relations. The transaction planner is independent of the file format.
 use crate::{Decision, Rule};
 use anyhow::{Context, Result, ensure};
 use morrow::HostValue;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[cfg(feature = "sqlite")]
-mod sqlite;
-#[cfg(feature = "sqlite")]
-pub use sqlite::{Commit, Cursor, Database, WriteRequest};
+#[cfg(feature = "disk")]
+mod disk;
+#[cfg(feature = "disk")]
+pub use disk::{Commit, Cursor, Database, WriteRequest};
 
 mod tables;
 use tables::TableHistory;
