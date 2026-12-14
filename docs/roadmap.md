@@ -29,6 +29,6 @@ On Linux, install the [build tools](../README.md#development), Python 3.11 or la
 
 ## Deployment limits
 
-The checks use synthetic data on one machine. They do not establish availability across hosts, power-loss recovery or hosted S3 behavior. A tenant has one ordered history. Separate tenants can use different groups. Transactions cannot span groups. The placement directory, branch creation receipts and live object bucket need separate protection. Restoring an application archive alone cannot recreate those services.
+The cluster checks use synthetic data on one machine. The separate [hosted backup check](s3.md#use-hetzner-object-storage) uses a private Hetzner bucket. A tenant has one ordered history. Separate tenants can use different groups. Transactions cannot span groups. The placement directory, branch creation receipts and live object bucket need separate protection. Restoring an application archive alone cannot recreate those services.
 
 The cluster endpoints trust every accepted client certificate for the whole history they serve. Morrow execution has a fuel limit. Compilation still requires trusted code. Use disposable data while evaluating the development build.

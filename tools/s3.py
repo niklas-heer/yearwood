@@ -61,7 +61,34 @@ def sha256_hex(value):
     return value
 
 
-def client(endpoint, aws_region):
+LOCATIONS = ("fsn1", "nbg1", "hel1")
+
+
+def client(endpoint, aws_region, hetzner_location=None):
+    if hetzner_location is not None:
+        if hetzner_location not in LOCATIONS:
+            raise Failure("invalid Hetzner location")
+        access = os.environ.get("YEARWOOD_S3_ACCESS_KEY_ID")
+        secret = os.environ.get("YEARWOOD_S3_SECRET_ACCESS_KEY")
+        if not access or not secret:
+            raise Failure("missing Yearwood object storage credentials")
+        return boto3.client(
+            "s3",
+            endpoint_url=f"https://{hetzner_location}.your-objectstorage.com",
+            region_name=hetzner_location,
+            aws_access_key_id=access,
+            aws_secret_access_key=secret,
+            config=Config(
+                proxies={},
+                signature_version="s3v4",
+                s3={"addressing_style": "path"},
+                request_checksum_calculation="when_required",
+                response_checksum_validation="when_required",
+                connect_timeout=10,
+                read_timeout=30,
+                retries={"mode": "standard", "total_max_attempts": 3},
+            ),
+        )
     if aws_region is not None:
         if not re.fullmatch(r"[a-z][a-z0-9-]{1,61}[0-9]", aws_region):
             raise Failure("invalid AWS region")
@@ -91,7 +118,10 @@ def put_new(s3, bucket, key, body):
         s3.put_object(Bucket=bucket, Key=key, Body=body, IfNoneMatch="*")
         return True
     except ClientError as error:
-        if error_code(error) in ("PreconditionFailed", "412"):
+        if (
+            error_code(error) in ("PreconditionFailed", "412")
+            or error.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+        ):
             return False
         raise
 
@@ -129,7 +159,7 @@ def run_yearwood(exe, *args):
 
 
 def backup(args):
-    s3 = client(args.endpoint_url, args.aws_region)
+    s3 = client(args.endpoint_url, args.aws_region, args.hetzner_location)
     with tempfile.TemporaryDirectory(prefix="yearwood-s3-") as work:
         archive = os.path.join(work, "archive")
         run_yearwood(args.exe, "snapshot" if args.live else "export", args.db, archive)
@@ -184,7 +214,7 @@ def parse_manifest(data):
 def restore(args):
     if os.path.lexists(args.new_db):
         raise Failure(f"{args.new_db} already exists")
-    s3 = client(args.endpoint_url, args.aws_region)
+    s3 = client(args.endpoint_url, args.aws_region, args.hetzner_location)
     chunks = []
     digest, _ = read_object(s3, args.bucket, manifest_key(args.name), chunks.append, MAX_MANIFEST)
     if digest != args.manifest_sha256:
@@ -211,6 +241,7 @@ def parser():
         destination = sub.add_mutually_exclusive_group(required=True)
         destination.add_argument("--endpoint-url", type=local_endpoint, help="loopback S3 endpoint")
         destination.add_argument("--aws-region", help="use AWS S3 and the SDK credential chain in this region")
+        destination.add_argument("--hetzner-location", choices=LOCATIONS, help="use Hetzner Object Storage")
         return sub
 
     sub = command("backup", "Export DB and store it as a new named backup. Prints the manifest SHA-256.", backup)
@@ -239,7 +270,10 @@ def main(argv):
         print(f"yearwood s3: error: {error}", file=sys.stderr)
         return 1
     except (ClientError, BotoCoreError) as error:
-        print(f"yearwood s3: error: {error}", file=sys.stderr)
+        print(
+            f"yearwood s3: {type(error).__name__} {error_code(error) if isinstance(error, ClientError) else ''}",
+            file=sys.stderr,
+        )
         return 1
     return 0
 
