@@ -9,6 +9,8 @@ use yearwood::{
 #[cfg(feature = "disk")]
 mod cluster;
 #[cfg(feature = "disk")]
+mod refunds;
+#[cfg(feature = "disk")]
 mod service;
 #[cfg(feature = "disk")]
 mod workbench;
@@ -26,6 +28,11 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
         },
         ResumeReplay {
             branch: Version,
+            limit: Option<usize>,
+        },
+        Impact {
+            checkpoint: Version,
+            offset: Option<usize>,
             limit: Option<usize>,
         },
         Diff {
@@ -95,6 +102,11 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
         Operation::ResumeReplay { branch, limit } => {
             to_value(db.resume_replay(branch, limit.unwrap_or(256))?)?
         }
+        Operation::Impact {
+            checkpoint,
+            offset,
+            limit,
+        } => to_value(db.impact(checkpoint, offset.unwrap_or(0), limit.unwrap_or(50))?)?,
         Operation::Diff {
             left,
             right,
@@ -154,7 +166,7 @@ fn main() -> Result<()> {
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "disk")]
     let usage = format!(
-        "{USAGE}\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood cluster CONFIG SHARD FILE JSON"
+        "{USAGE}\nyearwood refunds DB CHECKPOINT FUNCTION CUSTOMER_COLUMN NEW_HTML\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM | agent-resume DB BRANCH\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood cluster CONFIG SHARD FILE JSON"
     );
     #[cfg(not(feature = "disk"))]
     let usage = USAGE;
@@ -171,8 +183,20 @@ fn main() -> Result<()> {
             cluster::run(config, shard, Path::new(path), input)
         }
         #[cfg(feature = "disk")]
+        [cmd, path, checkpoint, name, column, out] if cmd == "refunds" => refunds::report(
+            Path::new(path),
+            checkpoint.parse()?,
+            name,
+            column.parse()?,
+            Path::new(out),
+        ),
+        #[cfg(feature = "disk")]
         [cmd, path, report] if cmd == "pricing" => {
             workbench::pricing(Path::new(path), Path::new(report))
+        }
+        #[cfg(feature = "disk")]
+        [cmd, path, branch] if cmd == "agent-resume" => {
+            workbench::resume_agent(Path::new(path), branch.parse()?)
         }
         #[cfg(feature = "disk")]
         [cmd, path, from] if cmd == "agent" => workbench::agent(Path::new(path), from.parse()?),

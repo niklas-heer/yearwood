@@ -8,7 +8,10 @@ use std::collections::HashMap;
 #[cfg(feature = "disk")]
 mod disk;
 #[cfg(feature = "disk")]
-pub use disk::{Commit, Cursor, Database, Diff, Difference, Progress, Proposal, WriteRequest};
+pub use disk::{
+    Commit, Cursor, Database, DecisionChange, Diff, Difference, Impact, Progress, Proposal, Totals,
+    WriteRequest,
+};
 
 mod functions;
 pub use functions::{Argument, Cell, Invocation};

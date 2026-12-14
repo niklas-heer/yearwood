@@ -33,6 +33,25 @@ with subprocess.Popen(
     agent.stdin.close()
 ```
 
-The session fills in its own branch for `head` and `write_once`. Requests that specify a different branch fail. The other available operations are `schema`, `get`, `select`, `at`, `view`, `receipt` and `diff`. Use the same ID and payload to retry a batch within the session. See [batch receipts](coordination.md) and [function calls](functions.md).
+The session fills in its own branch for `head` and `write_once`. Requests that specify a different branch fail. Read operations include `schema`, `get`, `select`, `at`, `view`, `receipt` and `diff`. Use the same ID and payload to retry a batch within the session. See [batch receipts](coordination.md) and [function calls](functions.md).
 
 Closing stdin leaves the branch in history. Record its ID to inspect it later. Starting another session creates another fork. All versions remain readable. The process owns the file and accepts trusted, local input up to 64 KiB per line. This limits accidental writes through this protocol. An agent with independent filesystem access can still modify files.
+
+## Replay a correction
+
+Start the session at the version before the orders. Send `start_replay` with a fixed source tip and a replacement function. Yearwood creates a new replay branch at the session base and switches the session to it. Earlier experiments remain readable. Record the returned branch number. Send `resume_replay` until `through` equals `tip`. The session supplies the branch. To continue after closing the process, the operator runs `yearwood agent-resume DB BRANCH` with that replay branch.
+
+For the 24-order demo, run `yearwood agent shop.db 2` and send these two lines.
+
+```json
+{"op":"start_replay","tip":50,"replacement":{"op":"function","name":"price","source":"pub pure fn apply(total: Int, units: Int) -> Int { if units >= 3 { total * 90 / 100 } else { total } }"}}
+{"op":"resume_replay"}
+```
+
+Use the returned `version` as the `checkpoint` in an `impact` request. The [large example](pricing.md) includes a complete agent client.
+
+## Inspect individual decisions
+
+Use `{"op":"impact","checkpoint":253129,"limit":20}` with your own checkpoint number. A final table diff can hide a charge that another write replaced. Impact compares the original and replayed outputs of each cell call, map row and booking. For bookings it compares the sale decision. Use `at` for inventory totals and rule revisions.
+
+Each reply covers one checkpoint. It lists changed decisions and totals by function. Integer sums use decimal strings to preserve precision. When `next_offset` is present, repeat the request with that `offset` to see more changes. Count the totals only once per checkpoint. Follow `previous` until it is null, including across empty pages. The latest checkpoint comes first. The same operation works through the CLI, service and cluster client.

@@ -22,6 +22,8 @@ To build from source, install Rust with rustup, a C compiler and CMake. The chec
 
 Open `refunds.html` in a browser. Pick a discount to see exactly which orders would change. Then [give an agent a writable fork](docs/agent.md) to test its own edits. The report uses local data and works offline.
 
+For the full experiment, [replay 100 million orders](docs/pricing.md) and export the refund due to each customer. The guide includes an agent client and measurements under a 256 MB limit.
+
 ## Try the relational store
 
 - [Recalculate a charge with Morrow and compare branches](docs/functions.md).

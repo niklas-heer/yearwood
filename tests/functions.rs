@@ -206,3 +206,29 @@ fn vector_budget_splits_pages_only_between_transactions() -> Result<()> {
     assert_eq!(reader.at(end.version - 1)?, db.at(end.version - 1)?);
     reader.verify()
 }
+
+#[cfg(feature = "disk")]
+#[test]
+fn decision_comparison_retains_overwritten_charges_and_skips_siblings() -> Result<()> {
+    use yearwood::relational::Database;
+    let dir = tempfile::tempdir()?;
+    let mut db = Database::create(&dir.path().join("shop"))?;
+    db.write(0, &setup())?;
+    let sibling = db.fork(5)?;
+    db.write(sibling, &[charge()])?;
+    db.write(0, &[charge(), setup()[3].clone()])?;
+    let tip = db.head(0)?;
+    let start = db.start_replay(4, tip, function("price * quantity - 20"))?;
+    let page = db.resume_replay(start.branch, 10)?;
+    assert!(
+        db.diff(tip, page.version, "orders", "", 10)?
+            .changes
+            .is_empty()
+    );
+    let impact = db.impact(page.version, 0, 10)?;
+    assert_eq!(impact.totals["charge"].decisions, 1);
+    assert_eq!(impact.changes[0].source, 8);
+    assert_eq!(impact.changes[0].before, Value::Integer(240));
+    assert_eq!(impact.changes[0].after, Value::Integer(220));
+    Ok(())
+}

@@ -17,9 +17,11 @@ use std::{
 
 mod archive;
 mod codec;
+mod impact;
 mod replay;
 pub use archive::{Commit, Cursor};
 use codec::*;
+pub use impact::{DecisionChange, Impact, Totals};
 pub use replay::{Diff, Difference, Progress};
 
 type Change = (i64, u8, u64, i64);

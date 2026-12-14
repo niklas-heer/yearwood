@@ -24,7 +24,7 @@ pub struct Diff {
 
 // Each branch contributes one interval of global version numbers. A fork
 // record belongs to the child, while its parent fixes the ancestor cutoff.
-fn segments(s: &Snapshot, base: i64, tip: i64) -> Result<HashMap<i64, i64>> {
+pub(super) fn segments(s: &Snapshot, base: i64, tip: i64) -> Result<HashMap<i64, i64>> {
     ensure!(base >= 0 && base <= tip, "invalid replay interval");
     let mut result = HashMap::new();
     let mut line = Lineage::default();
@@ -158,24 +158,21 @@ impl Database {
                 {
                     continue;
                 }
-                if let Some(cmd) = r.command.and_then(Command::replay_command) {
-                    match &cmd {
-                        Command::Function { name, .. } if replace.as_ref() == Some(name) => {
-                            continue;
+                if let Some(cmd) = r
+                    .command
+                    .filter(|c| c.included_in_replay(&replace))
+                    .and_then(Command::replay_command)
+                {
+                    if matches!(cmd, Command::Map { .. }) {
+                        maps += 1;
+                        if maps > MAX_MAPS {
+                            ensure!(boundary.1 > 0, "oversized map transaction");
+                            commands.truncate(boundary.1);
+                            through = boundary.0;
+                            break;
                         }
-                        Command::Rule { .. } if replace.is_none() => continue,
-                        Command::Map { .. } => {
-                            maps += 1;
-                            if maps > MAX_MAPS {
-                                ensure!(boundary.1 > 0, "oversized map transaction");
-                                commands.truncate(boundary.1);
-                                through = boundary.0;
-                                break;
-                            }
-                            commands.push(cmd);
-                        }
-                        _ => commands.push(cmd),
                     }
+                    commands.push(cmd);
                 }
             }
             ensure!(through == end || maps > MAX_MAPS, "short replay source");
@@ -230,5 +227,16 @@ impl Database {
             })
             .collect();
         Ok(Diff { changes, next })
+    }
+}
+
+impl Command {
+    pub(super) fn included_in_replay(&self, replace: &Option<String>) -> bool {
+        match self {
+            Self::Function { name, .. } => replace.as_ref() != Some(name),
+            Self::Rule { .. } => replace.is_some(),
+            Self::Checkpoint { .. } | Self::WriteReceipt { .. } => false,
+            _ => true,
+        }
     }
 }

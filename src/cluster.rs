@@ -99,7 +99,15 @@ fn execute(db: &mut Database, transport: &mut Transport, mut request: Value) -> 
         ensure!(
             matches!(
                 op,
-                "head" | "get" | "schema" | "select" | "view" | "receipt" | "at" | "diff"
+                "head"
+                    | "get"
+                    | "schema"
+                    | "select"
+                    | "view"
+                    | "receipt"
+                    | "at"
+                    | "diff"
+                    | "impact"
             ),
             "write through write_once"
         );

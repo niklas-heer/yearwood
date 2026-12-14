@@ -10,17 +10,27 @@ use yearwood::relational::{Command, Database, Version};
 
 /// Only allow mutations on the branch that this session owns. Re-encode
 /// parsed JSON so authorization and execution see exactly the same fields.
-fn request(db: &mut Database, branch: Version, line: &[u8]) -> Result<Value> {
+fn request(db: &mut Database, branch: &mut Version, from: Version, line: &[u8]) -> Result<Value> {
     let mut op: Value = serde_json::from_slice(line)?;
     match op["op"].as_str() {
-        Some("write_once" | "head") => {
+        Some("start_replay") => {
             ensure!(
-                op.get("branch").is_none_or(|b| b.as_i64() == Some(branch)),
+                op.get("from").is_none_or(|b| b.as_i64() == Some(from)),
+                "outside session base"
+            );
+            op["from"] = json!(from);
+            let result = crate::dispatch(db, &op.to_string())?;
+            *branch = result["branch"].as_i64().context("missing replay branch")?;
+            return Ok(result);
+        }
+        Some("write_once" | "head" | "resume_replay") => {
+            ensure!(
+                op.get("branch").is_none_or(|b| b.as_i64() == Some(*branch)),
                 "outside session branch"
             );
             op["branch"] = json!(branch);
         }
-        Some("get" | "schema" | "select" | "at" | "receipt" | "view" | "diff") => {}
+        Some("get" | "schema" | "select" | "at" | "receipt" | "view" | "diff" | "impact") => {}
         _ => anyhow::bail!("operation unavailable in agent mode"),
     }
     crate::dispatch(db, &op.to_string())
@@ -29,12 +39,33 @@ fn request(db: &mut Database, branch: Version, line: &[u8]) -> Result<Value> {
 pub fn agent(path: &Path, from: Version) -> Result<()> {
     let mut db = Database::open(path)?;
     let branch = db.fork(from)?;
+    session(db, from, branch)
+}
+
+/// The operator selects an existing replay branch. No session operation
+/// can grant access to an arbitrary branch by submitting a version number.
+pub fn resume_agent(path: &Path, branch: Version) -> Result<()> {
+    let db = Database::open(path)?;
+    let fork = db.at(branch)?;
+    ensure!(
+        fork.command.is_none()
+            && fork.branch == branch
+            && matches!(
+                db.at(db.head(branch)?)?.command,
+                Some(Command::Checkpoint { .. })
+            ),
+        "expected a replay branch"
+    );
+    session(db, fork.parent, branch)
+}
+
+fn session(mut db: Database, from: Version, mut branch: Version) -> Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     writeln!(
         output,
         "{}",
-        json!({"branch":branch,"head":branch,"from":from,"protocol":1})
+        json!({"branch":branch,"head":db.head(branch)?,"from":from,"protocol":1})
     )?;
     output.flush()?;
     let mut line = Vec::new();
@@ -47,7 +78,7 @@ pub fn agent(path: &Path, from: Version) -> Result<()> {
             input.skip_until(b'\n')?;
             writeln!(output, "{}", json!({"error":"line exceeds 64 KiB"}))?;
         } else {
-            let reply = match request(&mut db, branch, &line) {
+            let reply = match request(&mut db, &mut branch, from, &line) {
                 Ok(result) => json!({"ok":result}),
                 Err(e) => json!({"error":e.to_string()}),
             };

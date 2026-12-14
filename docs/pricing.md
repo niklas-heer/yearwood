@@ -34,3 +34,30 @@ Submit this array as the commands of a [write_once batch](coordination.md). The 
 A map accepts 1 to 32 columns of equal length and 1 to 1,024 rows. Inputs and outputs together may contain up to 4,096 integers. A transaction can include 64 maps. Replay respects that bound even when a page could fit more source transactions. Upgrade all readers before using maps. Version 0.1.0 cannot decode these new commands.
 
 The large run batches 800 decisions per map and 40 maps per transaction. It measures independent decisions. For calculations that depend on the result of a previous order, use [cell calls](functions.md).
+
+## Find every affected customer
+
+The workload prints a replay checkpoint. Use that number in the next command. For a fresh 100-million-order run with the settings above, the checkpoint is 253129.
+
+```sh
+cargo build --locked --release
+target/release/yearwood refunds orders.db 253129 price 0 refunds.html
+```
+
+Open the file locally. Search by customer number or download the filtered rows as CSV. Each customer has a link back to the data in the form of two record versions and a row offset. Read those versions with `at` and compare the entries at that offset in `results`. Amounts use integer cents. The report sums all decreases separately so a price increase cannot cancel a refund.
+
+The report requires a finished checkpoint and a mapped function that returns charges in cents. The fourth argument after `refunds` selects the customer column, counting from zero. The report scans one checkpoint at a time. Memory grows with the number of distinct customers. It includes customer IDs and totals, so keep it private.
+
+To let an agent repeat the experiment, run the [example client](../tools/reprice.py). It asks Yearwood for a separate branch, changes the function and resumes in pages. The operator chooses the report path. After an interruption, pass `--resume BRANCH` with the branch number from the first line.
+
+```sh
+python3 tools/reprice.py target/release/yearwood orders.db agent.html
+```
+
+## Measurements
+
+On one Linux host, the disk-backed example recorded 100 million synthetic orders in 54.29 seconds. Replay took 92.94 seconds including the restart. The process peaked at 50,888 KiB RSS under the 256,000,000-byte limit with swap disabled. The database took 8,589,938,688 bytes after replay.
+
+The independent scan checked 200 million charges in 44.02 seconds. The scan and full integrity check together took 91.98 seconds. Generating the offline report took another 53.02 seconds and peaked at 77,700 KiB RSS under the same limit. The report found 60 million decreases across 100,000 customers. They totaled 61,178,002,966 cents. Original charges totaled 764,999,971,518 cents and replayed charges totaled 703,821,968,552 cents.
+
+These timings cover batched calculations on one machine. They exclude installation, serving traffic and uploading a backup. The smaller [interactive demo](../README.md#try-a-pricing-replay) runs on ordinary typed rows.
