@@ -307,6 +307,20 @@ impl Peer {
     }
 }
 
+/// Capture a fixed writer prefix while the service continues accepting edits.
+pub fn snapshot(address: SocketAddr, dest: &Path, target: Option<Cursor>) -> Result<()> {
+    ensure!(address.ip().is_loopback(), "expected loopback writer");
+    let mut peer = Peer::connect(address, IDLE)?;
+    let current: Cursor = peer.call(&json!({"op":"cursor"}), 4096)?;
+    let target = target.unwrap_or(current);
+    ensure!(target.0 <= current.0, "writer behind requested cursor");
+    Database::snapshot_to(dest, target, |after| {
+        peer.call(&json!({"op":"changes","after":after}), 8 * 1024 * 1024)
+    })?;
+    println!("{}", json!(target));
+    Ok(())
+}
+
 fn follow_connection(mut replica: Database, source: SocketAddr) -> Result<()> {
     let mut peer = Peer::connect(source, IDLE)?;
     loop {

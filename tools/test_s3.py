@@ -5,7 +5,9 @@ and `restore` copies the archive, both refusing to overwrite. See docs/s3.md
 for the command that runs these tests.
 """
 
+import contextlib
 import hashlib
+import io
 import json
 import logging
 import os
@@ -16,6 +18,8 @@ import unittest
 from pathlib import Path
 
 import boto3
+import s3 as transport
+from moto import mock_aws
 from moto.server import ThreadedMotoServer
 
 SCRIPT = Path(__file__).with_name("s3.py")
@@ -139,6 +143,28 @@ class S3Transport(unittest.TestCase):
         self.assertEqual([row["command"] for row in page["rows"]], [commands[1]])
         self.assertEqual(run("run", dest, '{"op":"head","branch":4}'), "7")
 
+    def test_live_writer_backup(self):
+        exe = Path("target/debug/yearwood").resolve()
+        source = self.work / "source"
+        copy = self.work / "copy"
+
+        def run(*args):
+            return subprocess.check_output([exe, *args], text=True, env=self.env, timeout=20).strip()
+
+        run("init", source)
+        run("run", source, '{"op":"fork","from":0}')
+        with subprocess.Popen(
+            [exe, "serve", source, "127.0.0.1:0"], stdout=subprocess.PIPE, text=True, env=self.env
+        ) as server:
+            try:
+                address = server.stdout.readline().strip()
+                digest = run("s3", "backup", "--live", "--endpoint-url", self.endpoint, address, BUCKET, "live")
+                run("s3", "restore", "--endpoint-url", self.endpoint, "--manifest-sha256", digest, BUCKET, "live", copy)
+                self.assertEqual(run("run", copy, '{"op":"head","branch":1}'), "1")
+                self.assertIsNone(server.poll())
+            finally:
+                server.kill()
+
     def test_round_trip_restores_identical_bytes(self):
         digest = self.backup()
         blob = hashlib.sha256(self.db.read_bytes()).hexdigest()
@@ -213,6 +239,40 @@ class S3Transport(unittest.TestCase):
         result = self.run_tool("backup", self.db, BUCKET, "../escape")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(self.keys(), [])
+
+
+class RegionalTransport(unittest.TestCase):
+    def test_regional_sdk_round_trip(self):
+        with mock_aws(), tempfile.TemporaryDirectory() as work:
+            self.work = Path(work)
+            self.stub = self.work / "yearwood"
+            self.stub.write_text(f"#!{sys.executable}\n{STUB}")
+            self.stub.chmod(0o700)
+            self.db = self.work / "example"
+            self.db.write_bytes(b"sample")
+            bucket = "regional-backup"
+            transport.client(None, "us-east-1").create_bucket(Bucket=bucket)
+            out = io.StringIO()
+            args = ["--aws-region", "us-east-1"]
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(transport.main([self.stub, "backup", *args, str(self.db), bucket, "shop"]), 0)
+            target = self.work / "restored"
+            self.assertEqual(
+                transport.main(
+                    [
+                        self.stub,
+                        "restore",
+                        *args,
+                        "--manifest-sha256",
+                        out.getvalue().strip(),
+                        bucket,
+                        "shop",
+                        str(target),
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(target.read_bytes(), self.db.read_bytes())
 
 
 if __name__ == "__main__":

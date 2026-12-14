@@ -62,6 +62,7 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
         Confirmed {
             cursor: yearwood::relational::Cursor,
         },
+        Cursor,
         Changes {
             after: yearwood::relational::Cursor,
         },
@@ -141,6 +142,7 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
         )?)?,
         Operation::WriteOnce(request) => to_value(db.write_once(&request)?)?,
         Operation::Confirmed { cursor } => to_value(db.confirmed(cursor)?)?,
+        Operation::Cursor => to_value(db.cursor()?)?,
         Operation::Changes { after } => to_value(db.next_commit(after)?)?,
         Operation::Head { branch } => to_value(db.head(branch)?)?,
         Operation::At { version } => to_value(db.at(version)?)?,
@@ -166,7 +168,7 @@ fn main() -> Result<()> {
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "disk")]
     let usage = format!(
-        "{USAGE}\nyearwood refunds DB CHECKPOINT FUNCTION CUSTOMER_COLUMN NEW_HTML\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM | agent-resume DB BRANCH\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood cluster CONFIG SHARD FILE JSON"
+        "{USAGE}\nyearwood refunds DB CHECKPOINT FUNCTION CUSTOMER_COLUMN NEW_HTML\nyearwood pricing NEW_DB NEW_HTML | agent DB FROM | agent-resume DB BRANCH\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood snapshot ADDRESS NEW_ARCHIVE [CURSOR] | export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON\nyearwood cluster CONFIG SHARD FILE JSON"
     );
     #[cfg(not(feature = "disk"))]
     let usage = USAGE;
@@ -245,6 +247,11 @@ fn main() -> Result<()> {
         #[cfg(feature = "disk")]
         [cmd, path] if cmd == "verify" => {
             yearwood::relational::Database::open(Path::new(path))?.verify()
+        }
+        #[cfg(feature = "disk")]
+        [cmd, address, dest, rest @ ..] if cmd == "snapshot" && rest.len() <= 1 => {
+            let target = rest.first().map(|s| serde_json::from_str(s)).transpose()?;
+            service::snapshot(address.parse()?, Path::new(dest), target)
         }
         #[cfg(feature = "disk")]
         [cmd, path, dest] if cmd == "export" => {

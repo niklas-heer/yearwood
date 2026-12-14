@@ -32,7 +32,7 @@ For the full experiment, [replay 100 million orders](docs/pricing.md) and export
 - [Run a writer and local read replicas](docs/service.md) with the same executable.
 - [Retry an atomic batch and wait for a second copy](docs/coordination.md).
 - [Coordinate authenticated writes across shards](docs/cluster.md) with etcd.
-- [Export and restore a history](docs/relational.md#archive-and-verify-a-history) or [test a local S3 backup](docs/s3.md).
+- [Export and restore a history](docs/relational.md#archive-and-verify-a-history) or [back up a live writer to S3](docs/s3.md).
 - [Reproduce the 100-million-request run](docs/scaling.md#relational-workload) under a 256 MB memory limit.
 
 Use synthetic data while evaluating this release. Each file has one writer. Local replicas can lag. The loopback service defaults to plaintext. [Enable mutual TLS](docs/service.md#authenticate-connections) on shared machines. Cluster mode requires mutual TLS and uses etcd elections.

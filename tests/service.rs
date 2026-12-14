@@ -385,3 +385,50 @@ fn unconfirmed_write_survives_restart_and_a_later_commit() -> Result<()> {
     assert!(copy.confirmed(serde_json::from_value(response["cursor"].clone())?)?);
     copy.verify()
 }
+
+#[test]
+fn live_snapshot_stops_at_one_committed_prefix_and_rejects_divergence() -> Result<()> {
+    use yearwood::relational::Database;
+    let dir = tempdir()?;
+    let db = dir.path().join("live");
+    init(&db)?;
+    let server = Server::start(&db)?;
+    let mut client = server.client()?;
+    let fork = json!({"op":"fork","from":0});
+    client.call(fork.clone())?;
+    let pin = client.call(json!({"op":"cursor"}))?["ok"].clone();
+    client.call(fork.clone())?;
+    let archive = dir.path().join("prefix");
+    let capture = |cursor: &Value| {
+        yearwood(&[
+            "snapshot",
+            &server.address,
+            archive.to_str().unwrap(),
+            &cursor.to_string(),
+        ])
+        .output()
+    };
+    let mut wrong = pin.clone();
+    wrong[1][0] = json!(wrong[1][0].as_u64().unwrap() ^ 1);
+    assert!(!capture(&wrong)?.status.success() && !archive.exists());
+    assert!(capture(&pin)?.status.success());
+    assert!(!capture(&pin)?.status.success());
+    let copy = dir.path().join("restored");
+    Database::restore(&archive, &copy)?;
+    let restored = Database::open(&copy)?;
+    assert_eq!(json!(restored.cursor()?), pin);
+    assert_eq!(restored.head(1)?, 1);
+    assert!(restored.head(2).is_err());
+    let current = dir.path().join("current");
+    assert!(
+        yearwood(&["snapshot", &server.address, path(&current)?])
+            .output()?
+            .status
+            .success()
+    );
+    drop(server);
+    let offline = dir.path().join("offline");
+    Database::open(&db)?.export(&offline)?;
+    assert_eq!(std::fs::read(current)?, std::fs::read(offline)?);
+    Ok(())
+}

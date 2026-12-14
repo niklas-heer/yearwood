@@ -66,31 +66,76 @@ fn batches(
     ensure!(facts.next().is_none(), "uncommitted tail");
     Ok(())
 }
+fn header(out: &mut impl Write, (last, expected): Cursor) -> Result<()> {
+    out.write_all(MAGIC)?;
+    out.write_all(FORMAT.as_bytes())?;
+    out.write_all(FIXED.as_bytes())?;
+    out.write_all(&genesis())?;
+    out.write_all(&last.to_le_bytes())?;
+    out.write_all(&expected)?;
+    Ok(())
+}
+
+fn write_commit(out: &mut impl Write, records: &[Record], digest: DigestBytes) -> Result<()> {
+    out.write_all(&u32::try_from(records.len())?.to_le_bytes())?;
+    out.write_all(&digest)?;
+    for r in records {
+        let bytes = encode(r)?;
+        for v in [r.branch, r.parent] {
+            out.write_all(&v.to_le_bytes())?;
+        }
+        out.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
+        out.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
 impl Database {
     pub fn export(&self, dest: &Path) -> Result<()> {
         let tx = self.snapshot()?;
-        let (last, expected) = tx.cursor()?;
         publish(dest, |path| {
             let mut out = BufWriter::new(File::create_new(path)?);
-            out.write_all(MAGIC)?;
-            out.write_all(FORMAT.as_bytes())?;
-            out.write_all(FIXED.as_bytes())?;
-            out.write_all(&genesis())?;
-            out.write_all(&last.to_le_bytes())?;
-            out.write_all(&expected)?;
-            batches(&tx, (0, genesis()), |records, digest| {
-                out.write_all(&u32::try_from(records.len())?.to_le_bytes())?;
-                out.write_all(&digest)?;
-                for r in records {
-                    let bytes = encode(r)?;
-                    for v in [r.branch, r.parent] {
-                        out.write_all(&v.to_le_bytes())?;
-                    }
-                    out.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
-                    out.write_all(&bytes)?;
-                }
-                Ok(())
+            header(&mut out, tx.cursor()?)?;
+            batches(&tx, Self::genesis_cursor(), |records, digest| {
+                write_commit(&mut out, records, digest)
             })?;
+            out.flush()?;
+            Ok(())
+        })
+    }
+
+    /// Stream a fixed prefix from a trusted writer. Only publish after
+    /// checking all links and matching the exact requested commit.
+    pub fn snapshot_to(
+        dest: &Path,
+        target: Cursor,
+        mut fetch: impl FnMut(Cursor) -> Result<Option<Commit>>,
+    ) -> Result<()> {
+        publish(dest, |path| {
+            let mut out = BufWriter::new(File::create_new(path)?);
+            header(&mut out, target)?;
+            let mut cursor = Self::genesis_cursor();
+            while cursor.0 < target.0 {
+                let commit = fetch(cursor)?.context("writer ended before requested cursor")?;
+                let next = commit.cursor()?;
+                ensure!(
+                    next.0 <= target.0 && commit.records.len() <= MAX_BATCH + 1,
+                    "invalid snapshot boundary"
+                );
+                let mut hash = Sha256::new().chain_update(cursor.1);
+                for record in &commit.records {
+                    cursor.0 = cursor.0.checked_add(1).context("version overflow")?;
+                    ensure!(record.version == cursor.0, "gap in snapshot");
+                    hash_record(&mut hash, record, &encode(record)?)?;
+                }
+                ensure!(
+                    DigestBytes::from(hash.finalize()) == next.1,
+                    "invalid snapshot digest"
+                );
+                write_commit(&mut out, &commit.records, next.1)?;
+                cursor = next;
+            }
+            ensure!(cursor == target, "snapshot diverged from requested cursor");
             out.flush()?;
             Ok(())
         })

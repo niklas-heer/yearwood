@@ -36,6 +36,8 @@ systemctl --user status yearwood
 
 Stop the unit with `systemctl --user stop yearwood` before running offline commands on the same file. A process restart cannot resolve a persistent disk failure.
 
+Use [online snapshots](s3.md#back-up-a-running-writer) to export a consistent archive without releasing the writer lock. The `cursor` operation returns a version and digest covering every branch.
+
 ## Protocol
 
 Send one JSON value per line. The service answers every non-blank line in the order it arrived on that connection. Blank lines get no reply.

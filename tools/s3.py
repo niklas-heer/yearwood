@@ -1,4 +1,4 @@
-"""Back up and restore Yearwood archives through a local S3-compatible endpoint.
+"""Back up and restore Yearwood archives through S3.
 
 Usage: s3.py YEARWOOD_EXE {backup,restore} ...
 
@@ -61,7 +61,15 @@ def sha256_hex(value):
     return value
 
 
-def client(endpoint):
+def client(endpoint, aws_region):
+    if aws_region is not None:
+        if not re.fullmatch(r"[a-z][a-z0-9-]{1,61}[0-9]", aws_region):
+            raise Failure("invalid AWS region")
+        return boto3.client(
+            "s3",
+            region_name=aws_region,
+            config=Config(ignore_configured_endpoint_urls=True, retries={"mode": "standard"}),
+        )
     region = boto3.session.Session().region_name or "us-east-1"
     return boto3.client(
         "s3",
@@ -121,10 +129,10 @@ def run_yearwood(exe, *args):
 
 
 def backup(args):
-    s3 = client(args.endpoint_url)
+    s3 = client(args.endpoint_url, args.aws_region)
     with tempfile.TemporaryDirectory(prefix="yearwood-s3-") as work:
         archive = os.path.join(work, "archive")
-        run_yearwood(args.exe, "export", args.db, archive)
+        run_yearwood(args.exe, "snapshot" if args.live else "export", args.db, archive)
         parts = []
         size = os.stat(archive).st_size
         with open(archive, "rb") as file:
@@ -176,7 +184,7 @@ def parse_manifest(data):
 def restore(args):
     if os.path.lexists(args.new_db):
         raise Failure(f"{args.new_db} already exists")
-    s3 = client(args.endpoint_url)
+    s3 = client(args.endpoint_url, args.aws_region)
     chunks = []
     digest, _ = read_object(s3, args.bucket, manifest_key(args.name), chunks.append, MAX_MANIFEST)
     if digest != args.manifest_sha256:
@@ -194,17 +202,20 @@ def restore(args):
 
 
 def parser():
-    top = argparse.ArgumentParser(prog="yearwood s3", description="Back up Yearwood archives to a local S3 endpoint.")
+    top = argparse.ArgumentParser(prog="yearwood s3", description="Back up Yearwood archives to S3.")
     commands = top.add_subparsers(dest="command", required=True)
 
     def command(name, help_text, run):
         sub = commands.add_parser(name, help=help_text, description=help_text)
         sub.set_defaults(run=run)
-        sub.add_argument("--endpoint-url", required=True, type=local_endpoint, help="loopback S3 endpoint")
+        destination = sub.add_mutually_exclusive_group(required=True)
+        destination.add_argument("--endpoint-url", type=local_endpoint, help="loopback S3 endpoint")
+        destination.add_argument("--aws-region", help="use AWS S3 and the SDK credential chain in this region")
         return sub
 
     sub = command("backup", "Export DB and store it as a new named backup. Prints the manifest SHA-256.", backup)
-    sub.add_argument("db", metavar="DB")
+    sub.add_argument("--live", action="store_true", help="read from a running writer at ADDRESS")
+    sub.add_argument("db", metavar="DB_OR_ADDRESS")
     sub.add_argument("bucket", metavar="BUCKET")
     sub.add_argument("name", metavar="NAME", type=backup_name)
 
