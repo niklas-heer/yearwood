@@ -41,7 +41,7 @@ pub struct Page {
     pub next: Option<String>,
 }
 
-fn valid_name(s: &str) -> bool {
+pub(super) fn valid_name(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
@@ -110,6 +110,8 @@ pub(super) struct Selection<'a> {
 impl Record {
     pub(super) fn row_address(&self) -> Option<(&str, &str)> {
         match self.command.as_ref()? {
+            Command::Function { name, .. } => Some(("$functions", name)),
+            Command::Applied { call, .. } => Some((&call.target.table, &call.target.key)),
             Command::CreateTable { table, .. } => Some((table, "")),
             Command::Put { table, key, .. } | Command::Delete { table, key } => Some((table, key)),
             _ => None,
@@ -117,7 +119,7 @@ impl Record {
     }
     fn matches(&self, filter: Option<&Filter>) -> bool {
         match &self.command {
-            Some(Command::Put { values, .. }) => {
+            Some(Command::Put { values, .. } | Command::Applied { values, .. }) => {
                 filter.is_none_or(|f| values.get(&f.column) == Some(&f.value))
             }
             _ => false,
@@ -166,7 +168,7 @@ impl TableHistory for Memory {
 }
 
 impl Lineage {
-    fn row(
+    pub(super) fn row(
         &mut self,
         h: &dyn History,
         v: Version,
@@ -195,7 +197,7 @@ impl Lineage {
 #[derive(Default)]
 pub(super) struct Pending {
     schemas: HashMap<String, Schema>,
-    live: HashMap<(String, String), bool>,
+    pub(super) live: HashMap<(String, String), Option<Row>>,
 }
 impl Pending {
     pub fn validate(
@@ -216,6 +218,7 @@ impl Pending {
                 self.schemas.insert(table.clone(), schema.clone());
                 return Ok(());
             }
+            Command::Applied { call, .. } => (&call.target.table, &call.target.key),
             Command::Put { table, key, .. } | Command::Delete { table, key } => (table, key),
             _ => anyhow::bail!("expected a table command"),
         };
@@ -230,22 +233,22 @@ impl Pending {
             std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
         };
         let address = (table.clone(), key.clone());
-        if let Command::Put { values, .. } = cmd {
+        if let Command::Put { values, .. } | Command::Applied { values, .. } = cmd {
             schema.check_row(values)?;
             ensure!(
                 serde_json::to_vec(cmd)?.len() <= 32768,
                 "row exceeds 32 KiB"
             );
-            self.live.insert(address, true);
+            self.live.insert(address, Some(values.clone()));
         } else {
             let exists = match self.live.get(&address) {
-                Some(live) => *live,
+                Some(live) => live.is_some(),
                 None => lineage
                     .row(h, v, table, key)?
                     .is_some_and(|r| r.matches(None)),
             };
             ensure!(exists, "missing row");
-            self.live.insert(address, false);
+            self.live.insert(address, None);
         }
         Ok(())
     }

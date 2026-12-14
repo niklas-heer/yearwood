@@ -10,6 +10,7 @@ The [relational workload](docs/relational.md) links shows, buyers and bookings. 
 
 ## Try the relational store
 
+- [Recalculate a charge with Morrow and compare branches](docs/functions.md).
 - [Create a table and query a secondary index](docs/tables.md) on any branch.
 - [Create a shop and replay bookings](docs/relational.md) through the embedded Rust API or the JSON CLI.
 - [Run a writer and local read replicas](docs/service.md) with the same executable.

@@ -17,8 +17,10 @@ use std::{
 
 mod archive;
 mod codec;
+mod replay;
 pub use archive::{Commit, Cursor};
 use codec::*;
+pub use replay::{Diff, Difference, Progress};
 
 type Change = (i64, u8, u64, i64);
 type Posting<'a> = (i64, &'a str, &'a str, &'a [u8], &'a str, i64);
@@ -153,7 +155,7 @@ fn project(
             if let Some(Command::CreateTable { schema, .. }) = &r.command {
                 schemas.insert(table, schema.clone());
             }
-            if let Some(Command::Put { values, .. }) = &r.command {
+            if let Some(values) = r.values() {
                 let schema = match schemas.entry(table) {
                     std::collections::hash_map::Entry::Vacant(slot) => slot
                         .insert(Lineage::default().schema(snapshot, records[0].parent, table)?),

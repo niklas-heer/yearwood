@@ -41,3 +41,7 @@ overflow-checks = true
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[[example]]
+name = "replay"
+required-features = ["disk"]

@@ -1,0 +1,144 @@
+//! Versioned Morrow programs compute typed cells. Receivers index the saved
+//! row without compiling the program. Replay re-reads every input instead.
+use super::*;
+use morrow::{Instance, Limits, Linker, Vm};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Cell {
+    pub table: String,
+    pub key: String,
+    pub column: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum Argument {
+    Cell(Cell),
+    Literal(Value),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Invocation {
+    pub function: String,
+    pub args: Vec<Argument>,
+    pub target: Cell,
+}
+
+pub(super) struct Function {
+    revision: Version,
+    code: Instance<()>,
+    vm: Vm,
+}
+
+impl Function {
+    pub(super) fn compile(name: &str, source: &str, revision: Version) -> Result<Self> {
+        ensure!(
+            tables::valid_name(name) && source.len() <= 16384,
+            "invalid function name or source length"
+        );
+        let p = morrow::compile_single("function", source).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        ensure!(p.find_export("apply").is_some(), "missing apply export");
+        Ok(Self {
+            revision,
+            code: Linker::new().instantiate(&p)?,
+            vm: Vm::new(),
+        })
+    }
+    fn run(&mut self, values: &[HostValue]) -> Result<Value> {
+        let result = self.code.call(
+            &mut self.vm,
+            &mut (),
+            "apply",
+            values,
+            Limits {
+                fuel: 1024,
+                ..Limits::default()
+            },
+        )?;
+        match result.value {
+            HostValue::Int(n) => Ok(Value::Integer(n)),
+            HostValue::Bool(b) => Ok(Value::Boolean(b)),
+            HostValue::String(s) => Ok(Value::Text(s)),
+            _ => anyhow::bail!("apply must return a table scalar"),
+        }
+    }
+}
+
+impl Batch<'_> {
+    fn read_input(&mut self, cell: &Cell) -> Result<Row> {
+        let row = match self
+            .tables
+            .live
+            .get(&(cell.table.clone(), cell.key.clone()))
+        {
+            Some(row) => row.clone(),
+            None => self
+                .lineage
+                .row(self.history, self.base, &cell.table, &cell.key)?
+                .and_then(|r| r.values().cloned()),
+        };
+        row.context("missing input row")
+    }
+
+    pub(super) fn call(&mut self, call: &Invocation) -> Result<Record> {
+        ensure!(call.args.len() <= 32, "too many function inputs");
+        let name = &call.function;
+        if !self.functions.contains_key(name) {
+            let r = self
+                .lineage
+                .row(self.history, self.base, "$functions", name)?
+                .context("unknown function")?;
+            let Some(Command::Function { source, .. }) = r.command else {
+                anyhow::bail!("invalid function record")
+            };
+            self.functions
+                .insert(name.clone(), Function::compile(name, &source, r.version)?);
+        }
+        let mut args = Vec::new();
+        for arg in &call.args {
+            let value = match arg {
+                Argument::Cell(c) => self
+                    .read_input(c)?
+                    .remove(&c.column)
+                    .context("unknown input column")?,
+                Argument::Literal(v) => v.clone(),
+            };
+            args.push(match value {
+                Value::Integer(v) => HostValue::Int(v),
+                Value::Text(v) => HostValue::String(v),
+                Value::Boolean(v) => HostValue::Bool(v),
+            });
+        }
+        let mut values = self.read_input(&call.target)?;
+        let function = self.functions.get_mut(name).context("unknown function")?;
+        values.insert(call.target.column.clone(), function.run(&args)?);
+        let cmd = Command::Applied {
+            call: call.clone(),
+            revision: function.revision,
+            values,
+        };
+        self.tables
+            .validate(self.history, &mut self.lineage, self.base, &cmd)?;
+        self.append(Some(cmd), None)
+    }
+}
+
+impl Record {
+    pub fn values(&self) -> Option<&Row> {
+        match self.command.as_ref()? {
+            Command::Put { values, .. } | Command::Applied { values, .. } => Some(values),
+            _ => None,
+        }
+    }
+}
+impl Command {
+    pub(super) fn replay_command(self) -> Option<Self> {
+        match self {
+            Self::Checkpoint { .. } | Self::WriteReceipt { .. } => None,
+            Self::Applied { call, .. } => Some(Self::Call { call }),
+            other => Some(other),
+        }
+    }
+}

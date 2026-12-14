@@ -8,8 +8,10 @@ use std::collections::HashMap;
 #[cfg(feature = "disk")]
 mod disk;
 #[cfg(feature = "disk")]
-pub use disk::{Commit, Cursor, Database, WriteRequest};
+pub use disk::{Commit, Cursor, Database, Diff, Difference, Progress, WriteRequest};
 
+mod functions;
+pub use functions::{Argument, Cell, Invocation};
 mod tables;
 use tables::TableHistory;
 pub use tables::{Column, Filter, Page, Row, Schema, Value};
@@ -22,6 +24,23 @@ pub const MAX_BATCH: usize = 10_000;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    Checkpoint {
+        through: Version,
+        tip: Version,
+        replace: Option<String>,
+    },
+    Function {
+        name: String,
+        source: String,
+    },
+    Call {
+        call: Invocation,
+    },
+    Applied {
+        call: Invocation,
+        revision: Version,
+        values: Row,
+    },
     /// Written only by write_once. Clients cannot submit receipt records.
     WriteReceipt {
         id: u64,
@@ -115,7 +134,15 @@ impl Record {
                     add(Key::Owned(show, buyer));
                 }
             }
-            Some(Command::CreateTable { .. } | Command::Put { .. } | Command::Delete { .. })
+            Some(
+                Command::Checkpoint { .. }
+                | Command::Function { .. }
+                | Command::Call { .. }
+                | Command::Applied { .. }
+                | Command::CreateTable { .. }
+                | Command::Put { .. }
+                | Command::Delete { .. },
+            )
             | None => {}
         }
     }
@@ -182,6 +209,7 @@ struct Batch<'a> {
     last: Version,
     root_high: Option<u64>,
     lineage: Lineage,
+    functions: HashMap<String, functions::Function>,
     tables: tables::Pending,
     rows: HashMap<Key, Option<Record>>,
     changes: Vec<Record>,
@@ -196,6 +224,7 @@ impl<'a> Batch<'a> {
             last,
             root_high: None,
             lineage: Lineage::default(),
+            functions: Default::default(),
             tables: Default::default(),
             rows: HashMap::new(),
             changes: Vec::new(),
@@ -264,7 +293,15 @@ impl<'a> Batch<'a> {
     fn apply(&mut self, cmd: &Command) -> Result<Record> {
         let mut outcome = None;
         match cmd {
-            Command::WriteReceipt { .. } => anyhow::bail!("reserved write receipt"),
+            Command::Checkpoint { .. } | Command::WriteReceipt { .. } | Command::Applied { .. } => {
+                anyhow::bail!("reserved record")
+            }
+            Command::Function { name, source } => {
+                let v = self.last.checked_add(1).context("version overflow")?;
+                self.functions
+                    .insert(name.clone(), functions::Function::compile(name, source, v)?);
+            }
+            Command::Call { call } => return self.call(call),
             Command::CreateTable { .. } | Command::Put { .. } | Command::Delete { .. } => {
                 self.tables
                     .validate(self.history, &mut self.lineage, self.base, cmd)?;
@@ -383,8 +420,8 @@ fn replay(
     while tip != base {
         ensure!(tip > base && tip > 0, "base is not an ancestor");
         let record = history.record(tip)?;
-        if let Some(cmd) = record.command
-            && !matches!(cmd, Command::Rule { .. } | Command::WriteReceipt { .. })
+        if let Some(cmd) = record.command.and_then(Command::replay_command)
+            && !matches!(cmd, Command::Rule { .. })
         {
             ensure!(commands.len() < MAX_BATCH - 1, "replay too large");
             commands.push(cmd);

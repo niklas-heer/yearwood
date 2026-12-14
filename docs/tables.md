@@ -35,7 +35,7 @@ At version 5, `get` returns `null`. Version 4 still returns the complete record,
 - Table and column names take 1 to 64 ASCII letters, digits or `_` characters. A primary key takes 1 to 256 UTF-8 bytes. The key is separate from the columns.
 - Declare 1 to 64 columns of type `text`, `boolean` or signed 64-bit `integer`. Every `put` inserts or replaces one complete row. Its compact JSON command can use up to 32 KiB. A missing row on `delete`, a type mismatch or a duplicate table aborts the batch.
 - Use `select` without a filter to list rows in key order by UTF-8 bytes. A filter matches one indexed column by exact value. Each page contains up to `limit` records (1 to 256, default 50). Pass the returned `next` as `after` with the same version and filter. Stop when `next` is null.
-- Schemas and index declarations stay fixed. There are no joins between user tables, range filters or unique secondary indexes. Morrow still runs the ticket rules only.
+- Schemas and index declarations stay fixed. There are no joins between user tables, range filters or unique secondary indexes. [Morrow functions](functions.md) can read cells across tables and update existing rows.
 
 redb stores pointers to row versions for each primary key and indexed value. Reads merge candidate keys from each ancestor up to its fork point, then check the latest visible row. Many edits to the same values can make a short page expensive. The in-memory model scans history. Restore and replication rebuild indexes from the commands. Run `yearwood verify DB` to check every pointer.
 
@@ -46,3 +46,5 @@ Use the [migration guide](migration.md) for older relational files. Upgrade all 
 Run `cargo run --locked --release --example tables`. The [example](../examples/tables.rs) inserts 100,000 synthetic tasks in batches of 1,000. It moves one group of 100 tasks on a fork, reopens the file and checks the updated groups. It then reads all 1,000 groups at the original version and checks each returned version in key order. A full verification follows the timed reads.
 
 A pre-migration SQLite run used a 256 MB memory limit with swap disabled. Inserts took 1.22 seconds. The 1,000 historical queries and their checks took 1.67 seconds. The process peaked at 27,584 KiB RSS. The main database file used 17,838,080 bytes after reopening. This run used a warm filesystem cache and one indexed integer column. It says little about workloads with heavy updates or large text values.
+
+On redb, one local run under the same memory cap took 1.04 seconds to insert and 313 ms to query and check those rows. Peak RSS reached 39,740 KiB. The file occupied 35,655,680 bytes by length, including unused space.

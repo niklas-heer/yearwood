@@ -177,7 +177,11 @@ fn answer(line: &[u8], jobs: &SyncSender<Job>, updates: &Updates) -> Value {
     {
         return dispatch_job(line, jobs);
     }
-    if matches!(op, Some("write" | "write_once" | "fork" | "replay")) && reply.get("ok").is_some() {
+    if matches!(
+        op,
+        Some("write" | "write_once" | "fork" | "replay" | "start_replay" | "resume_replay")
+    ) && reply.get("ok").is_some()
+    {
         updates.notify();
     }
     reply

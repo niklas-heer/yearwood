@@ -15,6 +15,22 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
     #[derive(serde::Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
     enum Operation {
+        StartReplay {
+            from: Version,
+            tip: Version,
+            replacement: Command,
+        },
+        ResumeReplay {
+            branch: Version,
+            limit: Option<usize>,
+        },
+        Diff {
+            left: Version,
+            right: Version,
+            table: String,
+            after: Option<String>,
+            limit: Option<usize>,
+        },
         Schema {
             version: Version,
             table: String,
@@ -67,6 +83,27 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
         },
     }
     Ok(match serde_json::from_str(input)? {
+        Operation::StartReplay {
+            from,
+            tip,
+            replacement,
+        } => to_value(db.start_replay(from, tip, replacement)?)?,
+        Operation::ResumeReplay { branch, limit } => {
+            to_value(db.resume_replay(branch, limit.unwrap_or(256))?)?
+        }
+        Operation::Diff {
+            left,
+            right,
+            table,
+            after,
+            limit,
+        } => to_value(db.diff(
+            left,
+            right,
+            &table,
+            after.as_deref().unwrap_or(""),
+            limit.unwrap_or(50),
+        )?)?,
         Operation::Schema { version, table } => to_value(db.schema(version, &table)?)?,
         Operation::Get {
             version,
