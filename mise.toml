@@ -55,6 +55,7 @@ mkdir -p scratch
 export TMPDIR="$PWD/scratch"
 exe="$PWD/target/release/yearwood"
 python3 -B tools/test_tls.py "$exe"
+python3 -B tools/restart.py "$exe" --rows 10
 python3 -B tools/test_isolated.py "$exe"
 python3 -B tools/test_partitions.py "$exe" "$etcd"
 run_storage_check() {

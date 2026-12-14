@@ -77,8 +77,19 @@ If planning fails or panics, the transaction drops pending changes. A commit err
 
 - A request that hangs occupies one worker. A stalled writer blocks later writes. Clients then see timeouts and busy errors, and the process needs a restart.
 - A timeout does not tell the client whether the request was applied. Use [write_once](coordination.md) to retry a batch safely.
-- The process runs until it is stopped. It has no graceful shutdown.
-- The tests cover process termination. Power loss remains untested.
+- On Unix, SIGTERM and SIGINT stop admission and let workers finish queued jobs before closing the file. A blocked peer can delay shutdown. Set a stop timeout in the supervisor.
+- The [recovery tests](recovery-tests.md) cover process termination and guest power cuts. Host storage remained powered.
+
+## Trade write latency for crash recovery time
+
+Set `YEARWOOD_QUICK_REPAIR=1` on `serve`, `follow` or `cluster-serve` to save allocator state and use two-phase commits. This costs extra writes and flushes. The default is off. The last durable commit determines how much work redb needs after a crash. Changing the setting on restart first affects the next commit. Use `Database::open_with` and `DatabaseOptions` to choose this behavior or change the 32 MiB page cache in an embedded application.
+
+On Linux, run `python3 -B tools/restart.py target/release/yearwood`. The [test](../tools/restart.py) times startup through the first cursor read, then checks the final receipt and verifies every file. One warm run used four copies of the same synthetic database. Each finished at 35,655,680 bytes.
+
+| Mode | Restart after SIGTERM | Restart after SIGKILL | Median write in the SIGKILL run |
+| --- | --- | --- | --- |
+| Default | 4.42 ms | 48.07 ms | 2.77 ms |
+| Quick repair | 4.41 ms | 7.42 ms | 5.16 ms |
 
 ## Add a reader without sharing files
 

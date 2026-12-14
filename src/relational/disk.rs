@@ -322,21 +322,39 @@ pub enum Proposal {
     New(Commit),
 }
 
+/// Local tuning never changes the history format or a receipt.
+#[derive(Clone, Copy, Debug)]
+pub struct DatabaseOptions {
+    /// Target size of the page cache in bytes.
+    pub cache_bytes: usize,
+    /// Save allocator state and use two-phase commits to reduce crash recovery work.
+    pub quick_repair: bool,
+}
+impl Default for DatabaseOptions {
+    fn default() -> Self {
+        Self {
+            cache_bytes: 32 * 1024 * 1024,
+            quick_repair: false,
+        }
+    }
+}
+
 /// Clone the handle to share one open database across threads.
 #[derive(Clone)]
 pub struct Database {
     engine: Arc<redb::Database>,
     uncertain: Arc<AtomicBool>,
+    quick_repair: bool,
 }
 impl Database {
-    fn builder() -> redb::Builder {
+    fn builder(options: DatabaseOptions) -> redb::Builder {
         let mut b = redb::Database::builder();
-        b.set_cache_size(32 * 1024 * 1024);
+        b.set_cache_size(options.cache_bytes);
         b
     }
     fn initialize(path: &Path, role: &str) -> Result<()> {
         File::create_new(path)?;
-        let db = Self::builder().create(path)?;
+        let db = Self::builder(DatabaseOptions::default()).create(path)?;
         let tx = db.begin_write()?;
         tx.open_table(META)?.insert("format", ORDERED_FORMAT)?;
         tx.open_table(META)?.insert("role", role)?;
@@ -353,8 +371,13 @@ impl Database {
         Self::open(path)
     }
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, DatabaseOptions::default())
+    }
+    pub fn open_with(path: &Path, options: DatabaseOptions) -> Result<Self> {
+        ensure!(options.cache_bytes > 0, "page cache cannot be empty");
         let db = Self {
-            engine: Arc::new(Self::builder().open(path)?),
+            engine: Arc::new(Self::builder(options).open(path)?),
+            quick_repair: options.quick_repair,
             uncertain: Arc::default(),
         };
         let snapshot = db.snapshot()?;
@@ -418,7 +441,10 @@ impl Database {
             }
         }
     }
-    fn finish(&self, tx: WriteTransaction) -> Result<()> {
+    fn finish(&self, mut tx: WriteTransaction) -> Result<()> {
+        if self.quick_repair {
+            tx.set_quick_repair(true);
+        }
         if let Err(e) = tx.commit() {
             self.uncertain.store(true, Ordering::Release);
             return Err(e.into());

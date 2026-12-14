@@ -250,7 +250,7 @@ pub fn serve(config: String, shard: String, path: &Path, address: &str) -> Resul
         std::env::var_os("YEARWOOD_TLS_DIR").is_some(),
         "cluster service requires YEARWOOD_TLS_DIR"
     );
-    let mut db = Database::open(path)?;
+    let mut db = crate::service::open(path)?;
     db.replica_cursor()?;
     let (mut active, scope) = gateway(&config, &shard)?;
     let remote = active.head()?;
@@ -316,7 +316,7 @@ pub fn serve(config: String, shard: String, path: &Path, address: &str) -> Resul
             session = Some(transport);
             Ok(reply)
         },
-        || Ok(()),
+        |_| Ok(None),
     )
 }
 

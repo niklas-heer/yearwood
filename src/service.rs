@@ -7,18 +7,18 @@ use serde_json::{Value, json};
 use std::{
     any::Any,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread,
     time::{Duration, Instant},
 };
-use yearwood::relational::{Commit, Cursor, Database, WriteRequest};
+use yearwood::relational::{Commit, Cursor, Database, DatabaseOptions, WriteRequest};
 
 /// Longest accepted request line in bytes, excluding the newline.
 const MAX_MESSAGE: usize = 64 * 1024;
@@ -92,6 +92,7 @@ impl Job {
 }
 #[derive(Default)]
 struct Stats {
+    stopping: Arc<AtomicBool>,
     requests: AtomicUsize,
     errors: AtomicUsize,
     busy_us: AtomicUsize,
@@ -103,15 +104,27 @@ struct Groups {
     grouped_requests: u64,
 }
 
+pub(crate) fn open(path: &Path) -> Result<Database> {
+    let mut options = DatabaseOptions::default();
+    if let Some(value) = std::env::var_os("YEARWOOD_QUICK_REPAIR") {
+        options.quick_repair = match value.to_str() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => anyhow::bail!("YEARWOOD_QUICK_REPAIR must be 0 or 1"),
+        };
+    }
+    Database::open_with(path, options)
+}
+
 /// Serve the database at `path` on a loopback `address` until the process ends.
 /// Prints the bound address on stdout once the database has opened.
 pub fn serve(path: &Path, address: &str) -> Result<()> {
     serve_with(
-        Database::open(path)?,
+        open(path)?,
         address,
         false,
         |db, job| job.read(db),
-        || Ok(()),
+        |_| Ok(None),
     )
 }
 pub(crate) fn serve_with(
@@ -119,7 +132,7 @@ pub(crate) fn serve_with(
     address: &str,
     cluster: bool,
     dispatch: impl FnMut(&mut Database, &Job) -> Result<Value> + Send + 'static,
-    start: impl FnOnce() -> Result<()>,
+    start: impl FnOnce(Arc<AtomicBool>) -> Result<Option<thread::JoinHandle<()>>>,
 ) -> Result<()> {
     let addresses: Vec<_> = address
         .to_socket_addrs()
@@ -137,25 +150,33 @@ pub(crate) fn serve_with(
     );
     let listener = TcpListener::bind(&addresses[..]).with_context(|| format!("bind {address}"))?;
     let stats = Arc::new(Stats::default());
+    let mut workers = Vec::new();
     let reads = (!cluster)
-        .then(|| readers(db.clone(), stats.clone()))
+        .then(|| readers(db.clone(), stats.clone(), &mut workers))
         .transpose()?;
-    let jobs = start_worker(db, dispatch, !cluster, stats.clone())?;
-    start()?;
+    let jobs = start_worker(db, dispatch, !cluster, stats.clone(), &mut workers)?;
+    #[cfg(unix)]
+    shutdown_on_signal(listener.local_addr()?, stats.clone())?;
+    if let Some(worker) = start(stats.stopping.clone())? {
+        workers.push(worker);
+    }
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{}", listener.local_addr()?)?;
     stdout.flush()?;
     drop(stdout);
 
-    let open = Arc::new(AtomicUsize::new(0));
+    let mut clients: Vec<(std::sync::Weak<TcpStream>, thread::JoinHandle<()>)> = Vec::new();
     for stream in listener.incoming() {
+        if stats.stopping.load(Ordering::Acquire) {
+            break;
+        }
         let Ok(mut stream) = stream else {
             // Accept fails transiently, for example when file descriptors run out.
             thread::sleep(Duration::from_millis(50));
             continue;
         };
-        let slot = Slot::take(&open);
-        if slot.is_none() {
+        clients.retain(|(_, handle)| !handle.is_finished());
+        if clients.len() >= MAX_CONNECTIONS {
             if config.is_none()
                 && stream
                     .set_write_timeout(Some(Duration::from_millis(100)))
@@ -170,18 +191,58 @@ pub(crate) fn serve_with(
         let reads = reads.clone();
         let config = config.clone();
         let policy = policy.clone();
-        thread::spawn(move || {
-            let _slot = slot;
-            let _ = connection(
-                stream,
-                &jobs,
-                reads.as_ref(),
-                &stats.updates,
-                config,
-                policy,
-            );
+        let Ok(socket) = stream.try_clone().map(Arc::new) else {
+            continue;
+        };
+        let weak = Arc::downgrade(&socket);
+        let handle = thread::spawn(move || {
+            let _socket = socket;
+            let _ = connection(stream, &jobs, reads.as_ref(), &stats, config, policy);
+        });
+        clients.push((weak, handle));
+    }
+    drop((listener, jobs, reads));
+    // Stop reading new requests, but leave the reply half open for accepted jobs.
+    for (socket, _) in &clients {
+        if let Some(socket) = socket.upgrade() {
+            let _ = socket.shutdown(Shutdown::Read);
+        }
+    }
+    for (_, client) in clients {
+        let _ = client.join();
+    }
+    for worker in workers {
+        worker
+            .join()
+            .map_err(|_| anyhow!("database worker stopped unexpectedly"))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn shutdown_on_signal(mut address: SocketAddr, stats: Arc<Stats>) -> Result<()> {
+    use signal_hook::{
+        consts::{SIGINT, SIGTERM},
+        iterator::Signals,
+    };
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    if address.ip().is_unspecified() {
+        address.set_ip(if address.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
         });
     }
+    thread::Builder::new()
+        .name("yearwood-shutdown".into())
+        .spawn(move || {
+            if signals.forever().next().is_some() {
+                stats.stopping.store(true, Ordering::Release);
+                stats.updates.notify();
+                // Wake accept even when the server has no connected clients.
+                let _ = TcpStream::connect_timeout(&address, Duration::from_secs(1));
+            }
+        })?;
     Ok(())
 }
 
@@ -190,26 +251,32 @@ fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
         .unwrap_or_else(|panic| Err(anyhow!("database worker panicked: {}", text(&*panic))))
 }
 
-fn readers(db: Database, stats: Arc<Stats>) -> Result<SyncSender<Job>> {
+fn readers(
+    db: Database,
+    stats: Arc<Stats>,
+    workers: &mut Vec<thread::JoinHandle<()>>,
+) -> Result<SyncSender<Job>> {
     let (jobs, queue) = mpsc::sync_channel::<Job>(QUEUE);
     let queue = Arc::new(Mutex::new(queue));
     for n in 0..4 {
         let (mut db, queue, stats) = (db.clone(), queue.clone(), stats.clone());
-        thread::Builder::new()
-            .name(format!("yearwood-read-{n}"))
-            .spawn(move || {
-                loop {
-                    // Release the queue lock before taking a snapshot or executing a query.
-                    let next = queue.lock().unwrap().recv();
-                    let Ok(job) = next else { break };
-                    let begin = Instant::now();
-                    let result = guarded(|| job.read(&mut db));
-                    job.reply(result, &stats);
-                    stats
-                        .busy_us
-                        .fetch_add(begin.elapsed().as_micros() as usize, Ordering::Relaxed);
-                }
-            })?;
+        workers.push(
+            thread::Builder::new()
+                .name(format!("yearwood-read-{n}"))
+                .spawn(move || {
+                    loop {
+                        // Release the queue lock before taking a snapshot or executing a query.
+                        let next = queue.lock().unwrap().recv();
+                        let Ok(job) = next else { break };
+                        let begin = Instant::now();
+                        let result = guarded(|| job.read(&mut db));
+                        job.reply(result, &stats);
+                        stats
+                            .busy_us
+                            .fetch_add(begin.elapsed().as_micros() as usize, Ordering::Relaxed);
+                    }
+                })?,
+        );
     }
     Ok(jobs)
 }
@@ -219,9 +286,10 @@ fn start_worker(
     mut dispatch: impl FnMut(&mut Database, &Job) -> Result<Value> + Send + 'static,
     local: bool,
     stats: Arc<Stats>,
+    workers: &mut Vec<thread::JoinHandle<()>>,
 ) -> Result<SyncSender<Job>> {
     let (jobs, queue) = mpsc::sync_channel::<Job>(QUEUE);
-    thread::Builder::new()
+    workers.push(thread::Builder::new()
         .name("yearwood-database".into())
         .spawn(move || {
             let started = Instant::now();
@@ -268,7 +336,7 @@ fn start_worker(
                     .busy_us
                     .fetch_add(begin.elapsed().as_micros() as usize, Ordering::Relaxed);
             }
-        })?;
+        })?);
     Ok(jobs)
 }
 
@@ -335,7 +403,7 @@ fn connection(
     stream: TcpStream,
     jobs: &SyncSender<Job>,
     reads: Option<&SyncSender<Job>>,
-    updates: &Updates,
+    stats: &Stats,
     config: Option<Arc<rustls::ServerConfig>>,
     policy: Option<access::Policy>,
 ) -> Result<()> {
@@ -350,13 +418,16 @@ fn connection(
         if (&mut reader).take(limit).read_until(b'\n', &mut line)? == 0 {
             return Ok(());
         }
+        if stats.stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let reply = if line.len() > MAX_MESSAGE && line.last() != Some(&b'\n') {
             reader.skip_until(b'\n')?;
             error(format!("message exceeds {MAX_MESSAGE} bytes"))
         } else if line.trim_ascii().is_empty() {
             continue;
         } else {
-            answer(&line, jobs, reads, updates, grant.clone())
+            answer(&line, jobs, reads, &stats.updates, grant.clone())
         };
         send(reader.get_mut(), &reply)?;
     }
@@ -445,30 +516,11 @@ fn text(panic: &(dyn Any + Send)) -> &str {
         .unwrap_or("unknown cause")
 }
 
-/// One of the `MAX_CONNECTIONS` connection slots, released on drop.
-struct Slot(Arc<AtomicUsize>);
-
-impl Slot {
-    fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
-        open.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < MAX_CONNECTIONS).then_some(n + 1)
-        })
-        .ok()
-        .map(|_| Self(Arc::clone(open)))
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// Run the normal read service while a second connection follows a source.
 /// Each reconnect resumes from the local committed digest.
 pub fn follow(path: &Path, address: &str, source: SocketAddr) -> Result<()> {
     ensure!(source.ip().is_loopback(), "source must be on loopback");
-    let local = Database::open(path)?;
+    let local = open(path)?;
     local.replica_cursor()?;
     // Only start pulling after the listener binds and the database opens.
     serve_with(
@@ -476,14 +528,17 @@ pub fn follow(path: &Path, address: &str, source: SocketAddr) -> Result<()> {
         address,
         false,
         |db, job| job.read(db),
-        move || {
-            thread::Builder::new()
+        move |stopping| {
+            let worker = thread::Builder::new()
                 .name("yearwood-follower".into())
                 .spawn(move || {
-                    loop {
+                    while !stopping.load(Ordering::Acquire) {
                         let result = catch_unwind(AssertUnwindSafe(|| {
-                            follow_connection(local.clone(), source)
+                            follow_connection(local.clone(), source, &stopping)
                         }));
+                        if stopping.load(Ordering::Acquire) {
+                            break;
+                        }
                         match result {
                             Ok(Err(e)) => eprintln!("replication paused: {e:#}"),
                             Err(_) => eprintln!("replication worker panicked"),
@@ -492,7 +547,7 @@ pub fn follow(path: &Path, address: &str, source: SocketAddr) -> Result<()> {
                         thread::sleep(Duration::from_secs(1));
                     }
                 })?;
-            Ok(())
+            Ok(Some(worker))
         },
     )
 }
@@ -575,9 +630,16 @@ pub fn snapshot(address: SocketAddr, dest: &Path, target: Option<Cursor>) -> Res
     Ok(())
 }
 
-fn follow_connection(mut replica: Database, source: SocketAddr) -> Result<()> {
+fn follow_connection(
+    mut replica: Database,
+    source: SocketAddr,
+    stopping: &AtomicBool,
+) -> Result<()> {
     let mut peer = Peer::connect(source, IDLE)?;
     loop {
+        if stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let after = replica.replica_cursor()?;
         let sent = Instant::now();
         match peer.changes(after)? {
