@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up the live Yearwood writer and test a restore
+After=yearwood.service
+
+[Service]
+Type=oneshot
+Environment=YEARWOOD_TLS_DIR=%h/.config/yearwood/backup-tls
+Environment=PATH=%h/.local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env yearwood s3 protect --live --endpoint-url http://127.0.0.1:5000 127.0.0.1:7400 backups %h/.local/share/yearwood/recovery
+UMask=0077
+NoNewPrivileges=true

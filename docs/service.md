@@ -17,7 +17,7 @@ Set `YEARWOOD_TLS_DIR` on each server, follower and `commit` client to enable mu
 - `identity.crt` contains the certificate chain for this process. A server needs the listening IP address in its subject alternative names. A follower acts as both client and server.
 - `identity.key` contains the matching private key. Restrict its permissions to the service account.
 
-Missing or invalid credentials stop startup when this variable is set. Use a dedicated authority. Every accepted client can run every operation that the database role permits. Restart after rotating certificates. Run `python3 -B tools/test_tls.py target/release/yearwood` with OpenSSL 3 to exercise certificate refusal and confirmed writes.
+Missing or invalid credentials stop startup when this variable is set. Use a dedicated authority. Set a [certificate policy](#restrict-a-client-certificate) to restrict clients. Otherwise, each client has all permissions on the service. Restart after rotating certificates. Run `python3 -B tools/test_tls.py target/release/yearwood` with OpenSSL 3 to exercise certificate refusal and confirmed writes.
 
 Without this variable, the service uses plaintext loopback for local experiments. Anyone on the machine who can reach the port can access it. The [cluster service](cluster.md#serve-a-shard-to-application-clients) requires mutual TLS. Its connection to etcd has separate credentials.
 
@@ -111,7 +111,7 @@ Set `YEARWOOD_ACL` to a private JSON file when starting a TLS listener. The serv
 {"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef":{"branches":[0],"read":["sales"],"write":["sales"],"monitor":true}}
 ```
 
-With a policy, unlisted clients cannot connect. A restricted client can ask for service identity and the head of a listed branch. Reads require a version on that branch. The read list covers schema, get, select and range, including the joined table. Computed rows omit function arguments. Writes use `write_once` with only put and delete commands on listed tables. One forbidden command denies the whole request. An explicit `{"admin":true}` grants full access, including replication, code installation and raw history. Without a policy every authenticated client retains that access. Restart listeners to change grants.
+With a policy, unlisted clients cannot connect. A restricted client can ask for service identity and the head of a listed branch. Reads require a version on that branch. The read list covers schema, get, select and range, including the joined table. Computed rows omit function arguments. Writes use `write_once` with only put and delete commands on listed tables. One forbidden command denies the whole request. A dedicated `{"replicate":true}` grant allows snapshots and replication of the **entire history** without write access. An explicit `{"admin":true}` grants full access, including replication, code installation and raw history. Without a policy every authenticated client retains that access. Restart listeners to change grants.
 
 A monitor can send `{"op":"metrics"}`. The response includes uptime, local commit version, completed request count, errors and total worker microseconds. Counters start at process launch and cover jobs that reached the worker. They exclude connection failures and malformed input. On a follower compare the local version with the writer's to measure lag. A cluster service reports its local cache and a read of a newer version may require a head request to refresh it first.
 

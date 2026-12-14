@@ -58,8 +58,14 @@ def main(exe):
             subprocess.run([exe, "verify", file], check=True)
         acl = path / "permissions.json"
         fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert((path / "agent.crt").read_text())).hexdigest()
+        backup = hashlib.sha256(ssl.PEM_cert_to_DER_cert((path / "node.crt").read_text())).hexdigest()
         acl.write_text(
-            json.dumps({fingerprint: {"branches": [0], "read": ["sales"], "write": ["sales"], "monitor": True}})
+            json.dumps(
+                {
+                    backup: {"replicate": True},
+                    fingerprint: {"branches": [0], "read": ["sales"], "write": ["sales"], "monitor": True},
+                }
+            )
         )
         setup = {
             "op": "write",
@@ -68,6 +74,13 @@ def main(exe):
         }
         subprocess.run([exe, "run", db, json.dumps(setup)], check=True, capture_output=True)
         with serve(exe, {**server, "YEARWOOD_ACL": str(acl)}, "serve", db, local) as address:
+            archive = path / "backup"
+            subprocess.run([exe, "snapshot", address, archive], env=server, check=True, capture_output=True, timeout=10)
+            assert archive.stat().st_size > 0
+            denied = subprocess.run(
+                [exe, "snapshot", address, path / "denied"], env=client, check=False, capture_output=True, timeout=10
+            )
+            assert denied.returncode and not (path / "denied").exists()
             dest = path / "yearwood.prom"
             subprocess.run(
                 ["python3", Path(__file__).with_name("metrics.py"), *address.split(":"), dest], env=client, check=True
@@ -97,7 +110,7 @@ def main(exe):
                 assert "error" in request("range", table="sales", version=5, join={"table": "hidden"})
                 assert "error" in request("head", branch=1)
                 assert "error" in request("at", version=1)
-                assert request("metrics")["ok"]["errors_total"] == 5
+                assert request("metrics")["ok"]["errors_total"] == 6
         print("Scoped table access and worker metrics passed")
         print("TLS peer authentication, replication and confirmed writes passed")
 

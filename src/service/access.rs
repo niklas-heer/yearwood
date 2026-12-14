@@ -11,6 +11,8 @@ pub struct Grant {
     #[serde(default)]
     monitor: bool,
     #[serde(default)]
+    replicate: bool,
+    #[serde(default)]
     branches: BTreeSet<i64>,
     #[serde(default)]
     read: BTreeSet<String>,
@@ -49,6 +51,7 @@ impl Grant {
         match q["op"].as_str() {
             Some("identity") => true,
             Some("metrics") => self.monitor,
+            Some("cursor" | "changes" | "confirmed") => self.replicate,
             Some("head") => branch,
             Some("get" | "schema" | "select" | "range") => {
                 Self::contains(&self.read, &q["table"])
