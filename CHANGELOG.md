@@ -9,7 +9,7 @@ The development build reports 0.2.0-dev. [Run the demonstration and recovery che
 - Publish table changes across storage groups atomically in a new partitioned database. Migrate partitions when placement changes.
 - Coordinate forks and replay across clients. Place independent tenant histories, store large commits in S3 and retry through authenticated Yearwood endpoints.
 
-The new build reads existing redb histories. Upgrade all readers before using maps, schema changes or transaction checks. Version 0.1.0 cannot decode these records. Keep an export of the original history before upgrading.
+The new build reads existing redb histories. Fresh files use one ordered index for equality and range queries. Older builds reject the new file tag. Use export and restore to move compatible commands between builds. Upgrade all readers before using maps, schema changes or transaction checks. Version 0.1.0 cannot decode these records. Keep an export of the original history before upgrading.
 
 # Yearwood 0.1.0
 

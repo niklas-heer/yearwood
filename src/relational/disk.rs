@@ -28,6 +28,9 @@ pub use replay::{BranchReply, BranchRequest, Diff, Difference, Progress};
 
 type Change = (i64, u8, u64, i64);
 type Posting<'a> = (i64, &'a str, &'a str, &'a [u8], &'a str, i64);
+// The local projection can change without altering portable records or genesis.
+// A separate format tag prevents older writers from mixing index encodings.
+const ORDERED_FORMAT: &str = "yearwood/2 morrow-lang/1.1.0 book(int,int,int) fuel=1024 ordered/1";
 const META: TableDefinition<&str, &str> = TableDefinition::new("yearwood");
 const FACTS: TableDefinition<i64, &[u8]> = TableDefinition::new("facts");
 const CHANGES: TableDefinition<Change, ()> = TableDefinition::new("changes");
@@ -42,6 +45,7 @@ struct Snapshot {
     commits: ReadOnlyTable<i64, [u8; 32]>,
     heads: ReadOnlyTable<i64, i64>,
     replica: bool,
+    ordered: bool,
 }
 impl Snapshot {
     fn cursor(&self) -> Result<Cursor> {
@@ -113,7 +117,12 @@ impl TableHistory for Snapshot {
         Ok(Some(record))
     }
     fn candidates(&self, b: i64, v: i64, q: &Selection<'_>, after: &str) -> Result<Vec<String>> {
+        let ordered_col;
         let (col, val) = match q.filter {
+            Some(f) if self.ordered => {
+                ordered_col = format!("!{}", f.column);
+                (ordered_col.as_str(), query::ordered(&f.value))
+            }
             Some(f) => (f.column.as_str(), serde_json::to_vec(&f.value)?),
             None => ("", vec![]),
         };
@@ -178,8 +187,8 @@ fn project(
                                     query::index(
                                         &mut post,
                                         r,
-                                        table,
-                                        k,
+                                        (table, k),
+                                        snapshot.ordered,
                                         schema,
                                         Some(defaults),
                                         row.values().context("missing row")?,
@@ -194,7 +203,15 @@ fn project(
                         if t == table
                             && let Some(values) = values
                         {
-                            query::index(&mut post, r, table, k, schema, Some(defaults), values)?;
+                            query::index(
+                                &mut post,
+                                r,
+                                (table, k),
+                                snapshot.ordered,
+                                schema,
+                                Some(defaults),
+                                values,
+                            )?;
                         }
                     }
                     schemas.insert(table, (schema.clone(), true));
@@ -204,12 +221,13 @@ fn project(
                     if let Some(values) = r.values() {
                         if !schemas.contains_key(table) {
                             let schema = lineage.schema(snapshot, base, table)?;
-                            let ordered = matches!(
-                                lineage
-                                    .row(snapshot, base, table, "")?
-                                    .and_then(|r| r.command),
-                                Some(Command::AlterTable { .. })
-                            );
+                            let ordered = !snapshot.ordered
+                                && matches!(
+                                    lineage
+                                        .row(snapshot, base, table, "")?
+                                        .and_then(|r| r.command),
+                                    Some(Command::AlterTable { .. })
+                                );
                             schemas.insert(table, (schema, ordered));
                         }
                         let (schema, ordered) = &schemas[table];
@@ -217,8 +235,8 @@ fn project(
                         query::index(
                             &mut post,
                             r,
-                            table,
-                            key,
+                            (table, key),
+                            snapshot.ordered,
                             schema,
                             ordered.then_some(&empty),
                             values,
@@ -315,7 +333,7 @@ impl Database {
         File::create_new(path)?;
         let db = Self::builder().create(path)?;
         let tx = db.begin_write()?;
-        tx.open_table(META)?.insert("format", FORMAT)?;
+        tx.open_table(META)?.insert("format", ORDERED_FORMAT)?;
         tx.open_table(META)?.insert("role", role)?;
         tx.open_table(FACTS)?;
         tx.open_table(CHANGES)?;
@@ -356,10 +374,11 @@ impl Database {
         );
         let tx = self.engine.begin_read()?;
         let meta = tx.open_table(META)?;
-        ensure!(
-            meta.get("format")?.context("missing format")?.value() == FORMAT,
-            "unknown format"
-        );
+        let ordered = match meta.get("format")?.context("missing format")?.value() {
+            FORMAT => false,
+            ORDERED_FORMAT => true,
+            _ => anyhow::bail!("unknown format"),
+        };
         let replica = match meta.get("role")?.context("missing role")?.value() {
             "writer" => false,
             "replica" => true,
@@ -372,6 +391,7 @@ impl Database {
             heads: tx.open_table(HEADS)?,
             commits: tx.open_table(COMMITS)?,
             replica,
+            ordered,
         })
     }
     fn transaction<T>(

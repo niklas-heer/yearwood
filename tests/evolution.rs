@@ -152,3 +152,35 @@ fn ordered_pages_match_a_sorted_model_through_nested_forks() -> Result<()> {
     }
     db.verify()
 }
+
+#[test]
+fn repeated_postings_use_the_visible_value_on_each_branch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Database::create(&dir.path().join("hot"))?;
+    db.write(0, &[from_value(json!({"op":"create_table","table":"history","schema":{"columns":{"n":"integer"},"indexes":["n"]}}))?])?;
+    let put = |key: &str, n: i64| {
+        from_value::<Command>(json!({"op":"put","table":"history","key":key,"values":{"n":n}}))
+    };
+    db.write(0, &vec![put("a", -1)?; 300])?;
+    db.write(0, &[put("b", 0)?, put("c", 1)?])?;
+    let base = db.head(0)?;
+    let fork = db.fork(base)?;
+    db.write(fork, &[put("a", 9)?, put("d", -2)?, put("a", 2)?])?;
+    for (version, first, second) in [(base, "a", "b"), (db.head(fork)?, "d", "b")] {
+        let mut query: yearwood::relational::RangeQuery = from_value(
+            json!({"version":version,"table":"history","column":"n","lower":-3,"upper":9,"limit":1}),
+        )?;
+        let page = db.range(&query)?;
+        assert_eq!(page.rows[0].key, first);
+        query.after = page.next;
+        assert_eq!(db.range(&query)?.rows[0].key, second);
+        let filter = from_value(json!({"column":"n","value":-1}))?;
+        assert_eq!(
+            db.select(version, "history", Some(&filter), "", 10)?
+                .rows
+                .len(),
+            usize::from(version == base)
+        );
+    }
+    db.verify()
+}

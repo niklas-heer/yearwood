@@ -172,11 +172,14 @@ fn historical_indexes_survive_forks_replay_restore_and_replication() -> Result<(
     }
     let raw = redb::Database::open(path("shop"))?;
     let tx = raw.begin_write()?;
-    tx.open_table(redb::TableDefinition::<
-        (i64, &str, &str, &[u8], &str, i64),
-        (),
-    >::new("postings"))?
-        .remove((0, "tasks", "done", b"false".as_slice(), "z", 5))?;
+    assert!(
+        tx.open_table(redb::TableDefinition::<
+            (i64, &str, &str, &[u8], &str, i64),
+            (),
+        >::new("postings"))?
+            .remove((0, "tasks", "!done", [0u8].as_slice(), "z", 5))?
+            .is_some()
+    );
     tx.commit()?;
     drop(raw);
     let db = Database::open(&path("shop"))?;

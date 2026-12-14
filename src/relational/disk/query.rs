@@ -1,8 +1,8 @@
-//! Ordered indexes are opt-in through alter_table, keeping existing files readable.
+//! New files use a single ordered index for equality and range predicates.
 use super::*;
 use std::collections::BTreeMap;
 
-fn ordered(v: &Value) -> Vec<u8> {
+pub(super) fn ordered(v: &Value) -> Vec<u8> {
     match v {
         Value::Integer(n) => (*n as u64 ^ (1 << 63)).to_be_bytes().to_vec(),
         Value::Text(s) => s.as_bytes().to_vec(),
@@ -12,8 +12,8 @@ fn ordered(v: &Value) -> Vec<u8> {
 pub(super) fn index(
     post: &mut impl FnMut(Posting<'_>) -> Result<()>,
     r: &Record,
-    table: &str,
-    key: &str,
+    (table, key): (&str, &str),
+    ordered_only: bool,
     schema: &Schema,
     defaults: Option<&Row>,
     values: &Row,
@@ -23,15 +23,17 @@ pub(super) fn index(
             .get(col)
             .or_else(|| defaults?.get(col))
             .context("missing indexed column")?;
-        post((
-            r.branch,
-            table,
-            col,
-            &serde_json::to_vec(v)?,
-            key,
-            r.version,
-        ))?;
-        if defaults.is_some() {
+        if !ordered_only {
+            post((
+                r.branch,
+                table,
+                col,
+                &serde_json::to_vec(v)?,
+                key,
+                r.version,
+            ))?;
+        }
+        if ordered_only || defaults.is_some() {
             post((
                 r.branch,
                 table,
@@ -101,10 +103,11 @@ impl Database {
             );
             lineage.schema(&s, v, &j.table)?;
         }
-        let built = matches!(
-            lineage.row(&s, v, t, "")?.and_then(|r| r.command),
-            Some(Command::AlterTable { .. })
-        );
+        let built = s.ordered
+            || matches!(
+                lineage.row(&s, v, t, "")?.and_then(|r| r.command),
+                Some(Command::AlterTable { .. })
+            );
         let col = if built {
             format!("!{}", q.column)
         } else {
@@ -122,6 +125,8 @@ impl Database {
         let mut depth = 0;
         while let Some((b, cutoff)) = lineage.segment(&s, v, depth)? {
             depth += 1;
+            let mut last_post = None;
+            let mut boundary: Option<(Vec<u8>, String)> = None;
             for entry in s
                 .postings
                 .range((b, t, col.as_str(), lo.as_slice(), start_key, start_version)..)?
@@ -131,9 +136,21 @@ impl Database {
                 if (branch, table, c) != (b, t, col.as_str()) || (built && bytes > hi.as_slice()) {
                     break;
                 }
-                if version > cutoff {
+                if boundary
+                    .as_ref()
+                    .is_some_and(|(v, key)| (bytes, k) >= (v.as_slice(), key.as_str()))
+                {
+                    break;
+                }
+                if version > cutoff
+                    || last_post
+                        .as_ref()
+                        .is_some_and(|(v, key): &(Vec<u8>, String)| v == bytes && key == k)
+                {
                     continue;
                 }
+                // All versions of this posting resolve to the same visible row.
+                last_post = Some((bytes.to_vec(), k.to_owned()));
                 let Some(row) = lineage.row(&s, v, t, k)? else {
                     continue;
                 };
@@ -147,15 +164,14 @@ impl Database {
                 if q.after.as_ref().is_some_and(|a| &key <= a) {
                     continue;
                 }
-                let complete = built
-                    && rows.len() > limit
-                    && rows.last_key_value().is_some_and(|(last, _)| last <= &key);
-                if complete {
-                    break;
-                }
                 rows.insert(key, row);
                 if rows.len() > limit + 1 {
                     rows.pop_last();
+                }
+                if built && rows.len() > limit {
+                    boundary = rows
+                        .last_key_value()
+                        .map(|((v, k), _)| (ordered(v), k.clone()));
                 }
             }
         }
