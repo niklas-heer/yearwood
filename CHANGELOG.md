@@ -3,10 +3,13 @@
 The development build reports 0.2.0-dev. [Run the demonstration and recovery checks](docs/roadmap.md) from source.
 
 - Run independent Morrow calculations in column batches. Compare decisions, resume an agent experiment and export per-customer refunds.
-- Export a running writer at a fixed commit. Use a local S3 emulator or explicitly select an AWS region.
+- Export a running writer at a fixed commit. Verify backups on local S3, AWS or Hetzner. Automate restore drills and recover from a trusted catalog.
+- Add typed columns and indexes on a branch. Page through ordered ranges and join historical rows. Use a Morrow condition to abort a batch.
+- Restrict service clients by certificate, export Prometheus counters and run disposable agent copies in Linux namespaces.
+- Publish table changes across storage groups atomically in a new partitioned database. Migrate partitions when placement changes.
 - Coordinate forks and replay across clients. Place independent tenant histories, store large commits in S3 and retry through authenticated Yearwood endpoints.
 
-The new build reads existing redb histories. Upgrade all readers before using maps. Version 0.1.0 cannot decode the new map records. Keep an export of the original history before upgrading.
+The new build reads existing redb histories. Upgrade all readers before using maps, schema changes or transaction checks. Version 0.1.0 cannot decode these records. Keep an export of the original history before upgrading.
 
 # Yearwood 0.1.0
 

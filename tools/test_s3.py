@@ -23,6 +23,7 @@ from moto import mock_aws
 from moto.server import ThreadedMotoServer
 
 SCRIPT = Path(__file__).with_name("s3.py")
+EXE = Path(os.environ.get("YEARWOOD_TEST_EXE", "target/debug/yearwood")).resolve()
 BUCKET = "backups"
 STUB = """\
 import shutil, sys
@@ -128,7 +129,7 @@ class S3Transport(unittest.TestCase):
         self.assertEqual((self.work / "restored.db").read_bytes(), data)
 
     def test_cli_history(self):
-        exe = Path("target/debug/yearwood").resolve()
+        exe = EXE
         source = self.work / "shop"
         dest = self.work / "copy"
 
@@ -162,7 +163,7 @@ class S3Transport(unittest.TestCase):
         self.assertEqual(run("run", dest, '{"op":"head","branch":4}'), "7")
 
     def test_live_writer_backup(self):
-        exe = Path("target/debug/yearwood").resolve()
+        exe = EXE
         source = self.work / "source"
         copy = self.work / "copy"
 

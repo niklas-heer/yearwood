@@ -1,0 +1,38 @@
+# Exercise failures before serving traffic
+
+Run these checks in a trusted Linux checkout with synthetic data. They start disposable services and leave the installed writer alone.
+
+## Local services
+
+Run `mise run check-operations` for the TLS access checks, agent isolation, partition migration, cluster failures and a live recovery drill. Install the [development tools](../README.md#development), Python 3.11 or later, uv, OpenSSL 3, etcd 3.6, bubblewrap, GNU timeout and prlimit. The agent test needs user namespaces. The cluster tests use temporary certificates and real etcd processes. Moto runs on loopback. The command never contacts a hosted bucket.
+
+The included [transport tests](s3.md) corrupt the archive, replace a manifest and remove the newest recovery point. The [hosted check](s3.md#use-hetzner-object-storage) requires explicit credentials and a disposable bucket.
+
+## Partition two virtual machines and cut power
+
+Build the release binary. This test needs a Linux x86-64 host with KVM, a readable kernel image, QEMU, static BusyBox, cpio, mkfs.ext4, modprobe and zstd. The kernel must boot an initramfs with virtio PCI, virtio block, ext4 and a serial console. The script loads virtio networking modules from the running kernel. Use a matching kernel image. Give it a short temporary directory path for QEMU's control sockets.
+
+```sh
+cargo build --locked --release
+python3 -B tools/test_vm.py target/release/yearwood /path/to/static/busybox --count 3000
+```
+
+The [test](../tools/test_vm.py) creates two independent Linux guests with separate 256 MiB ext4 disks and 384 MiB of guest RAM each. A private virtual Ethernet link runs over loopback UDP. The harness forwards replication traffic between the two guest loopback services. It controls the guests through serial consoles.
+
+1. Write a batch and wait for the follower to confirm the same cursor.
+2. Disable the writer's network link. Write more batches. Check the reader every ten seconds and at the end of the outage. Its cursor must stay unchanged.
+3. Reconnect and verify the full digest. Write once more. Kill both QEMU processes as soon as the writer answers.
+4. Boot from the same disks. Run `verify` before opening each service. Check the acknowledged cursor and retry receipt.
+5. Send another write and kill the writer without reading its reply. Reboot and retry. Require exactly one complete batch and matching digests on both machines.
+
+One run acknowledged 3,000 isolated writes in 59.552 seconds. A second run under concurrent load took 74.967 seconds. Both disks passed verification after restart. The second run also checked the follower every ten seconds and recovered a lost reply. Serial I/O contributes to elapsed time. The guests share a physical host. Killing QEMU removes guest memory while the host storage stays powered. The test cannot establish durability through loss of controller power or a host filesystem failure.
+
+## Concurrent service workload
+
+```sh
+python3 -B tools/soak.py target/release/yearwood --clients 8 --batches 12500
+```
+
+Each client takes its own fork and sends one durable buyer creation per batch. Every tenth batch it retries the write and checks the stored command. Each client retries its first receipt again at the end. The [driver](../tools/soak.py) stops the server, verifies the file and checks the exact global version. Throughput includes retries and reads. Latency measures the first write round trip over plaintext loopback. File verification runs outside the timer.
+
+On one Linux host, eight clients completed 100,000 durable batches in 470.614 seconds, or 212.5 batches per second. Median write latency was 31.656 ms. The 95th percentile was 50.873 ms and the 99th was 60.776 ms. The slowest response took 990.035 ms. The final file used 64,270,336 bytes and verified at version 200,008. Other integration tests and both virtual machines shared the host for part of this run. These figures describe a busy development machine with one writer.

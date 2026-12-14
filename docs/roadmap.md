@@ -27,8 +27,16 @@ On Linux, install the [build tools](../README.md#development), Python 3.11 or la
 4. Back up the running service. Make another fork after the backup. Restore into a new local file.
 5. Check the restored database. The later fork must be absent. Retry the earlier write and regenerate the report. Require the exact same receipt and report bytes.
 
+## Go beyond the walkthrough
+
+- [Change a schema and join older rows](tables.md#change-a-schema-and-join-older-rows). The [model test](../tests/evolution.rs) checks ordered pagination across forks and deletes.
+- [Require a Morrow condition](functions.md#abort-a-batch-on-a-failed-condition) and [run agent code in a disposable copy](agent.md#run-untrusted-code-on-a-disposable-copy).
+- [Restrict certificates and export service metrics](service.md#restrict-a-client-certificate). [Schedule restore drills](s3.md#automate-a-restore-drill) and recover from a damaged backup.
+- [Split a table across groups](partitions.md). Race transfers and migrate partitions as capacity changes.
+- [Disconnect two Linux guests and cut power](recovery-tests.md). Check that an uncertain write has exactly one receipt after recovery.
+
 ## Deployment limits
 
-The cluster checks use synthetic data on one machine. The separate [hosted backup check](s3.md#use-hetzner-object-storage) uses a private Hetzner bucket. A tenant has one ordered history. Separate tenants can use different groups. Transactions cannot span groups. The placement directory, branch creation receipts and live object bucket need separate protection. Restoring an application archive alone cannot recreate those services.
+The cluster and virtual machine checks use synthetic data on one physical host. The separate [hosted backup check](s3.md#use-hetzner-object-storage) used a private Hetzner bucket. Existing independent tenant histories keep separate transaction boundaries. Partitioned tables use one shared directory for atomic publication. Protect that directory, branch receipts and live object storage separately. An application archive alone cannot recreate them.
 
-The cluster endpoints trust every accepted client certificate for the whole history they serve. Morrow execution has a fuel limit. Compilation still requires trusted code. Use disposable data while evaluating the development build.
+Without a certificate policy, every trusted service client can access all history. In-process compilation requires trusted code. The isolated agent can read its entire disposable copy. Use synthetic data while evaluating the development build.

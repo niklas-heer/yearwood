@@ -1,6 +1,7 @@
 """Check the real TLS listener, follower and commit client on loopback."""
 
 import argparse
+import contextlib
 import hashlib
 import json
 import shutil
@@ -11,6 +12,23 @@ import tempfile
 from pathlib import Path
 
 from test_cluster import certificates, identity, serve
+
+
+@contextlib.contextmanager
+def connection(path, address):
+    ctx = ssl.create_default_context(cafile=path / "ca.crt")
+    ctx.load_cert_chain(path / "agent.crt", path / "agent.key")
+    with (
+        socket.create_connection(("127.0.0.1", int(address.split(":")[1])), timeout=5) as raw,
+        ctx.wrap_socket(raw, server_hostname="127.0.0.1") as sock,
+        sock.makefile("rb") as stream,
+    ):
+
+        def request(op, **data):
+            sock.sendall(json.dumps({"op": op, **data}).encode() + b"\n")
+            return json.loads(stream.readline())
+
+        yield request
 
 
 def main(exe):
@@ -86,18 +104,7 @@ def main(exe):
                 ["python3", Path(__file__).with_name("metrics.py"), *address.split(":"), dest], env=client, check=True
             )
             assert "yearwood_up 1" in dest.read_text()
-            ctx = ssl.create_default_context(cafile=path / "ca.crt")
-            ctx.load_cert_chain(path / "agent.crt", path / "agent.key")
-            with (
-                socket.create_connection(("127.0.0.1", int(address.split(":")[1])), timeout=5) as raw,
-                ctx.wrap_socket(raw, server_hostname="127.0.0.1") as sock,
-                sock.makefile("rb") as stream,
-            ):
-
-                def request(op, **data):
-                    sock.sendall(json.dumps({"op": op, **data}).encode() + b"\n")
-                    return json.loads(stream.readline())
-
+            with connection(path, address) as request:
                 assert request("head", branch=0)["ok"] == 3
                 cmd = {"op": "put", "table": "sales", "key": "a", "values": {"n": 1}}
                 for forbidden in [dict(cmd, table="hidden"), {"op": "function", "name": "f", "source": "bad"}]:
@@ -111,6 +118,36 @@ def main(exe):
                 assert "error" in request("head", branch=1)
                 assert "error" in request("at", version=1)
                 assert request("metrics")["ok"]["errors_total"] == 6
+        # A table grant should expose a computed result without revealing
+        # the source argument or allowing access to the underlying decision.
+        cell = {"table": "sales", "key": "a", "column": "n"}
+        setup["commands"] = [
+            {"op": "function", "name": "reduce", "source": "pub pure fn apply(n: Int) -> Int { n / 10 }"},
+            {"op": "call", "call": {"function": "reduce", "args": [1234], "target": cell}},
+        ]
+        subprocess.run([exe, "run", db, json.dumps(setup)], check=True, capture_output=True)
+        with (
+            serve(exe, {**server, "YEARWOOD_ACL": str(acl)}, "serve", db, local) as address,
+            connection(path, address) as request,
+        ):
+            projected = request("get", table="sales", version=7, key="a")["ok"]
+            assert projected["command"] == {"op": "put", "key": "a", "table": "sales", "values": {"n": 123}}
+            assert request("select", table="sales", version=7)["ok"]["rows"] == [projected]
+        acl.write_text(json.dumps({backup: {"replicate": True}}))
+        with serve(exe, {**server, "YEARWOOD_ACL": str(acl)}, "serve", db, local) as address:
+            attempt = subprocess.run(
+                [exe, "snapshot", address, path / "unknown"], env=client, check=False, capture_output=True, timeout=10
+            )
+            assert attempt.returncode and not (path / "unknown").exists()
+        acl.write_text(json.dumps({fingerprint: {"unknown": True}}))
+        failed = subprocess.run(
+            [exe, "serve", db, local],
+            env={**server, "YEARWOOD_ACL": str(acl)},
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        assert failed.returncode and not failed.stdout
         print("Scoped table access and worker metrics passed")
         print("TLS peer authentication, replication and confirmed writes passed")
 

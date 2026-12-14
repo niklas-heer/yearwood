@@ -43,3 +43,25 @@ mkdir -p scratch
 TMPDIR="$PWD/scratch" uv run --no-project --with boto3==1.44.23 --with 'moto[server]==5.2.7' \
   python -B tools/test_growth.py target/release/yearwood target/release/examples/pricing "$etcd"
 '''
+
+[tasks.check-operations]
+shell = "sh -c"
+description = "Check permissions, isolated execution, restore drills and distributed transactions with disposable local services"
+run = '''
+set -eu
+etcd=$(command -v etcd) || { echo "Install etcd 3.6 and put etcd on PATH" >&2; exit 1; }
+cargo build --locked --release --bin yearwood --example pricing
+mkdir -p scratch
+export TMPDIR="$PWD/scratch"
+exe="$PWD/target/release/yearwood"
+python3 -B tools/test_tls.py "$exe"
+python3 -B tools/test_isolated.py "$exe"
+python3 -B tools/test_partitions.py "$exe" "$etcd"
+run_storage_check() {
+    uv run --no-project --with boto3==1.44.23 --with 'moto[server]==5.2.7' python -B "$@"
+}
+export YEARWOOD_TEST_EXE="$exe"
+run_storage_check tools/test_s3.py
+run_storage_check tools/test_cluster.py "$exe" "$etcd" --objects
+run_storage_check tools/test_growth.py "$exe" "$PWD/target/release/examples/pricing" "$etcd"
+'''
