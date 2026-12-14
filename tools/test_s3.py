@@ -100,6 +100,24 @@ class S3Transport(unittest.TestCase):
         self.assertIn(message, result.stderr)
         self.assertFalse((self.work / target).exists())
 
+    def test_recover_skips_damaged_points_and_never_replaces(self):
+        catalog = self.work / "trusted"
+        original = self.db.read_bytes()
+        first = self.run_tool("protect", self.db, BUCKET, catalog)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.db.write_bytes(b"later")
+        second = self.run_tool("protect", self.db, BUCKET, catalog)
+        name = json.loads(second.stdout)["name"]
+        self.s3.delete_object(Bucket=BUCKET, Key=f"manifests/{name}.json")
+        target = self.work / "recovered"
+        response = self.run_tool("recover", BUCKET, catalog, target)
+        self.assertEqual(response.returncode, 0, response.stderr)
+        self.assertEqual(json.loads(response.stdout), json.loads(first.stdout))
+        self.assertIn("skipping", response.stderr)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertNotEqual(self.run_tool("recover", BUCKET, catalog, target).returncode, 0)
+        self.assertEqual(target.read_bytes(), original)
+
     def test_multiple_parts(self):
         data = b"x" * (8 * 1024 * 1024) + b"tail"
         self.db.write_bytes(data)

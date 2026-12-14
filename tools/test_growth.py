@@ -72,9 +72,10 @@ def check(work, exe, pricing, group, url):
         assert ask(second, {"op": "cursor"}) == receipt
         print("Lost the first service and etcd leader. The other service returned the same receipt.", flush=True)
         args = ["--endpoint-url", url]
-        digest = run("s3", "backup", "--live", *args, second, "growth-backups", "shop", env=client)
+        catalog = work / "trusted"
+        point = json.loads(run("s3", "protect", "--live", *args, second, "growth-backups", catalog, env=client))
         assert ask(second, {"op": "fork", "from": 1, "id": 17}) == receipt[0] + 1
-        run("s3", "restore", *args, "--manifest-sha256", digest, "growth-backups", "shop", restored)
+        assert json.loads(run("s3", "recover", *args, "growth-backups", catalog, restored)) == point
     run("verify", restored)
     assert json.loads(run("run", restored, '{"op":"cursor"}')) == receipt
     assert json.loads(run("run", restored, json.dumps(write))) == receipt

@@ -15,6 +15,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import boto3
@@ -187,7 +190,9 @@ def backup(args):
     if not put_new(s3, args.bucket, manifest_key(args.name), manifest):
         raise Failure(f"backup {args.name!r} already exists in bucket {args.bucket!r}")
     check_object(s3, args.bucket, manifest_key(args.name), manifest_digest, len(manifest))
-    print(manifest_digest)
+    if args.command == "backup":
+        print(manifest_digest)
+    return manifest_digest
 
 
 def parse_manifest(data):
@@ -231,6 +236,58 @@ def restore(args):
         run_yearwood(args.exe, "restore", archive, args.new_db)
 
 
+def protect(args):
+    # Publish a recovery point only after a real restore into a fresh file.
+    catalog = Path(args.catalog)
+    catalog.mkdir(mode=0o700, parents=True, exist_ok=True)
+    args.name = f"auto-{time.time_ns():020d}-{uuid.uuid4().hex}"
+    args.manifest_sha256 = backup(args)
+    with tempfile.TemporaryDirectory() as work:
+        args.new_db = os.path.join(work, "probe")
+        restore(args)
+    record = {"name": args.name, "bucket": args.bucket, "sha256": args.manifest_sha256}
+    with tempfile.NamedTemporaryFile(dir=catalog, mode="w") as file:
+        json.dump(record, file)
+        file.flush()
+        os.fsync(file.fileno())
+        os.link(file.name, catalog / (args.name + ".json"))
+    fd = os.open(catalog, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    print(json.dumps(record))
+
+
+def recover(args):
+    if os.path.lexists(args.new_db):
+        raise Failure("recovery requires a new path")
+    for path in sorted(Path(args.catalog).glob("auto-*.json"), reverse=True):
+        try:
+            record = json.loads(path.read_bytes())
+            if record["bucket"] != args.bucket or record["name"] != path.stem or not NAME.fullmatch(path.stem):
+                raise Failure("wrong recovery point")
+            args.name = path.stem
+            args.manifest_sha256 = sha256_hex(record["sha256"])
+            restore(args)
+        except (
+            ClientError,
+            BotoCoreError,
+            Failure,
+            KeyError,
+            ValueError,
+            TypeError,
+            argparse.ArgumentTypeError,
+        ) as error:
+            if os.path.lexists(args.new_db):
+                raise Failure("check destination after interrupted publication") from error
+            print(f"skipping {path.name} ({type(error).__name__})", file=sys.stderr)
+            continue
+        print(json.dumps(record))
+        return
+    raise Failure("no verified recovery point available")
+
+
 def parser():
     top = argparse.ArgumentParser(prog="yearwood s3", description="Back up Yearwood archives to S3.")
     commands = top.add_subparsers(dest="command", required=True)
@@ -255,6 +312,15 @@ def parser():
     sub.add_argument("bucket", metavar="BUCKET")
     sub.add_argument("name", metavar="NAME", type=backup_name)
     sub.add_argument("new_db", metavar="NEW_DB")
+    sub = command("protect", "Back up, test a restore and save a trusted recovery point.", protect)
+    sub.add_argument("--live", action="store_true")
+    sub.add_argument("db")
+    sub.add_argument("bucket")
+    sub.add_argument("catalog")
+    sub = command("recover", "Restore the newest healthy point from a trusted local catalog.", recover)
+    sub.add_argument("bucket")
+    sub.add_argument("catalog")
+    sub.add_argument("new_db")
     return top
 
 
@@ -266,7 +332,7 @@ def main(argv):
     args.exe = argv[0]
     try:
         args.run(args)
-    except Failure as error:
+    except (Failure, OSError) as error:
         print(f"yearwood s3: error: {error}", file=sys.stderr)
         return 1
     except (ClientError, BotoCoreError) as error:

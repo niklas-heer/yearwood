@@ -116,3 +116,5 @@ With a policy, unlisted clients cannot connect. A restricted client can ask for 
 A monitor can send `{"op":"metrics"}`. The response includes uptime, local commit version, completed request count, errors and total worker microseconds. Counters start at process launch and cover jobs that reached the worker. They exclude connection failures and malformed input. On a follower compare the local version with the writer's to measure lag. A cluster service reports its local cache and a read of a newer version may require a head request to refresh it first.
 
 Run `python3 -B tools/test_tls.py target/release/yearwood` to check authentication, access rules, counters and replication.
+
+For a Prometheus node exporter textfile collector, schedule `python3 tools/metrics.py 127.0.0.1 7400 /path/to/collector/yearwood.prom` under the collector account. Use the same TLS environment as the client. The script replaces the file atomically and reports `yearwood_up 0` on connection failure. Alert on a missing file or stale `yearwood_scrape_timestamp_seconds` too.

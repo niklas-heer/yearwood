@@ -68,6 +68,11 @@ def main(exe):
         }
         subprocess.run([exe, "run", db, json.dumps(setup)], check=True, capture_output=True)
         with serve(exe, {**server, "YEARWOOD_ACL": str(acl)}, "serve", db, local) as address:
+            dest = path / "yearwood.prom"
+            subprocess.run(
+                ["python3", Path(__file__).with_name("metrics.py"), *address.split(":"), dest], env=client, check=True
+            )
+            assert "yearwood_up 1" in dest.read_text()
             ctx = ssl.create_default_context(cafile=path / "ca.crt")
             ctx.load_cert_chain(path / "agent.crt", path / "agent.key")
             with (
