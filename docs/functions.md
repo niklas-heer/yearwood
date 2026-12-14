@@ -43,3 +43,13 @@ TMPDIR="$PWD/scratch" cargo run --locked --release --example replay
 ```
 
 One local Linux run under a 256 MB memory limit with swap disabled replayed 1,000,000 calls over 1,001 pages in 25.48 seconds. The counter ended at 1,000,000 on the original branch and 2,000,000 on the replay branch. The process peaked at 43,748 KiB RSS. Verification ran after the timer stopped. The same test ran out of memory when the temporary file lived on tmpfs.
+
+## Abort a batch on a failed condition
+
+Install a function such as `pub pure fn apply(n: Int) -> Bool { n > 0 }` under the name `positive`. Put this command after the writes it should check.
+
+```json
+{"op":"require","function":"positive","args":[{"table":"sales","key":"a","column":"price"}]}
+```
+
+The function can read pending cells across tables and literal arguments. Only boolean true lets the batch proceed. A false result, wrong return type or trap rolls back the entire batch. Success records the arguments and function revision. Replay evaluates the condition again against the replay branch.

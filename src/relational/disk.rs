@@ -18,6 +18,8 @@ use std::{
 mod archive;
 mod codec;
 mod impact;
+mod query;
+pub use query::{Join, RangeQuery};
 mod replay;
 pub use archive::{Commit, Cursor};
 use codec::*;
@@ -143,6 +145,9 @@ fn project(
     mut post: impl FnMut(Posting<'_>) -> Result<()>,
 ) -> Result<()> {
     let mut schemas = HashMap::new();
+    let mut pending: HashMap<(&str, &str), Option<&Row>> = HashMap::new();
+    let base = records[0].parent;
+    let mut lineage = Lineage::default();
     for r in records {
         let mut result = Ok(());
         r.keys(|key| {
@@ -154,19 +159,71 @@ fn project(
         result?;
         if let Some((table, key)) = r.row_address() {
             post((r.branch, table, "", &[], key, r.version))?;
-            if let Some(Command::CreateTable { schema, .. }) = &r.command {
-                schemas.insert(table, schema.clone());
-            }
-            if let Some(values) = r.values() {
-                let schema = match schemas.entry(table) {
-                    std::collections::hash_map::Entry::Vacant(slot) => slot
-                        .insert(Lineage::default().schema(snapshot, records[0].parent, table)?),
-                    std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
-                };
-                for col in &schema.indexes {
-                    let bytes =
-                        serde_json::to_vec(values.get(col).context("missing indexed column")?)?;
-                    post((r.branch, table, col, &bytes, key, r.version))?;
+            match &r.command {
+                Some(Command::CreateTable { schema, .. }) => {
+                    schemas.insert(table, (schema.clone(), false));
+                }
+                Some(Command::AlterTable {
+                    schema, defaults, ..
+                }) => {
+                    // Rebuild visible postings at the alteration version. In-batch
+                    // writes shadow the snapshot, including deletes.
+                    if lineage.row(snapshot, base, table, "")?.is_some() {
+                        let mut after = String::new();
+                        loop {
+                            let page = tables::select(snapshot, base, table, None, &after, 256)?;
+                            for row in page.rows {
+                                let k = row.row_address().context("missing key")?.1;
+                                if !pending.contains_key(&(table, k)) {
+                                    query::index(
+                                        &mut post,
+                                        r,
+                                        table,
+                                        k,
+                                        schema,
+                                        Some(defaults),
+                                        row.values().context("missing row")?,
+                                    )?;
+                                }
+                            }
+                            let Some(next) = page.next else { break };
+                            after = next;
+                        }
+                    }
+                    for (&(t, k), values) in &pending {
+                        if t == table
+                            && let Some(values) = values
+                        {
+                            query::index(&mut post, r, table, k, schema, Some(defaults), values)?;
+                        }
+                    }
+                    schemas.insert(table, (schema.clone(), true));
+                }
+                _ => {
+                    pending.insert((table, key), r.values());
+                    if let Some(values) = r.values() {
+                        if !schemas.contains_key(table) {
+                            let schema = lineage.schema(snapshot, base, table)?;
+                            let ordered = matches!(
+                                lineage
+                                    .row(snapshot, base, table, "")?
+                                    .and_then(|r| r.command),
+                                Some(Command::AlterTable { .. })
+                            );
+                            schemas.insert(table, (schema, ordered));
+                        }
+                        let (schema, ordered) = &schemas[table];
+                        let empty = Row::new();
+                        query::index(
+                            &mut post,
+                            r,
+                            table,
+                            key,
+                            schema,
+                            ordered.then_some(&empty),
+                            values,
+                        )?;
+                    }
                 }
             }
         }

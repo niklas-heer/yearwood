@@ -185,6 +185,7 @@ fn execute(db: &mut Database, transport: &mut Transport, mut request: Value) -> 
                     | "get"
                     | "schema"
                     | "select"
+                    | "range"
                     | "view"
                     | "receipt"
                     | "at"

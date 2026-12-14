@@ -10,7 +10,7 @@ mod disk;
 #[cfg(feature = "disk")]
 pub use disk::{
     BranchReply, BranchRequest, Commit, Cursor, Database, DecisionChange, Diff, Difference, Impact,
-    Progress, Proposal, Totals, WriteRequest,
+    Join, Progress, Proposal, RangeQuery, Totals, WriteRequest,
 };
 
 mod functions;
@@ -48,6 +48,15 @@ pub enum Command {
         columns: Vec<Vec<i64>>,
         results: Vec<i64>,
     },
+    Require {
+        function: String,
+        args: Vec<Argument>,
+    },
+    Checked {
+        function: String,
+        args: Vec<Argument>,
+        revision: Version,
+    },
     Call {
         call: Invocation,
     },
@@ -65,6 +74,12 @@ pub enum Command {
     CreateTable {
         table: String,
         schema: Schema,
+    },
+    AlterTable {
+        table: String,
+        schema: Schema,
+        #[serde(default)]
+        defaults: Row,
     },
     Put {
         table: String,
@@ -153,6 +168,9 @@ impl Record {
                 Command::Checkpoint { .. }
                 | Command::Function { .. }
                 | Command::Call { .. }
+                | Command::Require { .. }
+                | Command::Checked { .. }
+                | Command::AlterTable { .. }
                 | Command::Applied { .. }
                 | Command::Map { .. }
                 | Command::Mapped { .. }
@@ -312,6 +330,7 @@ impl<'a> Batch<'a> {
         match cmd {
             Command::Checkpoint { .. }
             | Command::WriteReceipt { .. }
+            | Command::Checked { .. }
             | Command::Applied { .. }
             | Command::Mapped { .. } => {
                 anyhow::bail!("reserved record")
@@ -322,6 +341,22 @@ impl<'a> Batch<'a> {
                     .insert(name.clone(), functions::Function::compile(name, source, v)?);
             }
             Command::Map { function, columns } => return self.map(function, columns),
+            Command::Require { function, args } => return self.require(function, args),
+            Command::AlterTable {
+                table,
+                schema,
+                defaults,
+            } => {
+                let cmd = self.tables.alter(
+                    self.history,
+                    &mut self.lineage,
+                    self.base,
+                    table,
+                    schema,
+                    defaults,
+                )?;
+                return self.append(Some(cmd), None);
+            }
             Command::Call { call } => return self.call(call),
             Command::CreateTable { .. } | Command::Put { .. } | Command::Delete { .. } => {
                 self.tables

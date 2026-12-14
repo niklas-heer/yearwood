@@ -79,7 +79,9 @@ impl Batch<'_> {
                 .row(self.history, self.base, &cell.table, &cell.key)?
                 .and_then(|r| r.values().cloned()),
         };
-        row.context("missing input row")
+        let mut row = row.context("missing input row")?;
+        self.tables.fill(&cell.table, &mut row);
+        Ok(row)
     }
 
     fn load_function(&mut self, name: &str) -> Result<&mut Function> {
@@ -134,10 +136,10 @@ impl Batch<'_> {
         )
     }
 
-    pub(super) fn call(&mut self, call: &Invocation) -> Result<Record> {
-        ensure!(call.args.len() <= 32, "too many function inputs");
+    fn arguments(&mut self, inputs: &[Argument]) -> Result<Vec<HostValue>> {
+        ensure!(inputs.len() <= 32, "too many function inputs");
         let mut args = Vec::new();
-        for arg in &call.args {
+        for arg in inputs {
             let value = match arg {
                 Argument::Cell(c) => self
                     .read_input(c)?
@@ -151,6 +153,28 @@ impl Batch<'_> {
                 Value::Boolean(v) => HostValue::Bool(v),
             });
         }
+        Ok(args)
+    }
+    pub(super) fn require(&mut self, name: &str, inputs: &[Argument]) -> Result<Record> {
+        let args = self.arguments(inputs)?;
+        let f = self.load_function(name)?;
+        ensure!(
+            f.run(&args)? == Value::Boolean(true),
+            "condition {name} failed"
+        );
+        let cmd = Command::Checked {
+            function: name.into(),
+            args: inputs.to_vec(),
+            revision: f.revision,
+        };
+        ensure!(
+            serde_json::to_vec(&cmd)?.len() <= 32768,
+            "check exceeds 32 KiB"
+        );
+        self.append(Some(cmd), None)
+    }
+    pub(super) fn call(&mut self, call: &Invocation) -> Result<Record> {
+        let args = self.arguments(&call.args)?;
         let mut values = self.read_input(&call.target)?;
         let function = self.load_function(&call.function)?;
         values.insert(call.target.column.clone(), function.run(&args)?);
@@ -180,6 +204,7 @@ impl Command {
             Self::Mapped {
                 function, columns, ..
             } => Some(Self::Map { function, columns }),
+            Self::Checked { function, args, .. } => Some(Self::Require { function, args }),
             Self::Applied { call, .. } => Some(Self::Call { call }),
             other => Some(other),
         }

@@ -30,7 +30,9 @@ fn request(db: &mut Database, branch: &mut Version, from: Version, line: &[u8]) 
             );
             op["branch"] = json!(branch);
         }
-        Some("get" | "schema" | "select" | "at" | "receipt" | "view" | "diff" | "impact") => {}
+        Some(
+            "get" | "schema" | "select" | "range" | "at" | "receipt" | "view" | "diff" | "impact",
+        ) => {}
         _ => anyhow::bail!("operation unavailable in agent mode"),
     }
     crate::dispatch(db, &op.to_string())

@@ -10,7 +10,7 @@ pub enum Column {
     Boolean,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(untagged)]
 pub enum Value {
     Integer(i64),
@@ -63,7 +63,7 @@ impl Schema {
         );
         Ok(())
     }
-    fn check_value(&self, name: &str, value: &Value) -> Result<()> {
+    pub(super) fn check_value(&self, name: &str, value: &Value) -> Result<()> {
         let ty = match value {
             Value::Text(_) => Column::Text,
             Value::Integer(_) => Column::Integer,
@@ -112,7 +112,9 @@ impl Record {
         match self.command.as_ref()? {
             Command::Function { name, .. } => Some(("$functions", name)),
             Command::Applied { call, .. } => Some((&call.target.table, &call.target.key)),
-            Command::CreateTable { table, .. } => Some((table, "")),
+            Command::CreateTable { table, .. } | Command::AlterTable { table, .. } => {
+                Some((table, ""))
+            }
             Command::Put { table, key, .. } | Command::Delete { table, key } => Some((table, key)),
             _ => None,
         }
@@ -158,7 +160,7 @@ impl TableHistory for Memory {
                 && let Some((t, k)) = r.row_address()
                 && t == q.table
                 && k > after
-                && r.matches(q.filter)
+                && r.matches(None)
             {
                 keys.insert(k);
             }
@@ -177,7 +179,14 @@ impl Lineage {
     ) -> Result<Option<Record>> {
         let mut depth = 0;
         while let Some((branch, cutoff)) = self.segment(h, v, depth)? {
-            if let Some(record) = h.local_row(branch, cutoff, table, key)? {
+            if let Some(mut record) = h.local_row(branch, cutoff, table, key)? {
+                if let Some(Command::Put { values, .. } | Command::Applied { values, .. }) =
+                    &mut record.command
+                    && let Some(Command::AlterTable { defaults, .. }) =
+                        self.row(h, v, table, "")?.and_then(|r| r.command)
+                {
+                    fill(values, &defaults);
+                }
                 return Ok(Some(record));
             }
             depth += 1;
@@ -185,7 +194,7 @@ impl Lineage {
         Ok(None)
     }
     pub(super) fn schema(&mut self, h: &dyn History, v: Version, table: &str) -> Result<Schema> {
-        let Some(Command::CreateTable { schema, .. }) =
+        let Some(Command::CreateTable { schema, .. } | Command::AlterTable { schema, .. }) =
             self.row(h, v, table, "")?.and_then(|r| r.command)
         else {
             anyhow::bail!("unknown table {table}")
@@ -197,9 +206,77 @@ impl Lineage {
 #[derive(Default)]
 pub(super) struct Pending {
     schemas: HashMap<String, Schema>,
+    defaults: HashMap<String, Row>,
     pub(super) live: HashMap<(String, String), Option<Row>>,
 }
+fn fill(row: &mut Row, defaults: &Row) {
+    for (col, value) in defaults {
+        row.entry(col.clone()).or_insert_with(|| value.clone());
+    }
+}
 impl Pending {
+    pub fn fill(&self, table: &str, row: &mut Row) {
+        if let Some(d) = self.defaults.get(table) {
+            fill(row, d);
+        }
+    }
+    pub fn alter(
+        &mut self,
+        h: &dyn History,
+        lineage: &mut Lineage,
+        v: Version,
+        table: &str,
+        schema: &Schema,
+        delta: &Row,
+    ) -> Result<Command> {
+        schema.check()?;
+        let mut defaults = self.defaults.get(table).cloned().unwrap_or_default();
+        let old = if let Some(s) = self.schemas.get(table) {
+            s.clone()
+        } else {
+            lineage.schema(h, v, table)?
+        };
+        if !self.defaults.contains_key(table)
+            && let Some(Command::AlterTable {
+                defaults: prior, ..
+            }) = lineage.row(h, v, table, "")?.and_then(|r| r.command)
+        {
+            defaults = prior;
+        }
+        ensure!(
+            old.columns
+                .iter()
+                .all(|(c, t)| schema.columns.get(c) == Some(t)),
+            "cannot remove or retype a column"
+        );
+        for (c, value) in delta {
+            schema.check_value(c, value)?;
+            ensure!(
+                !old.columns.contains_key(c) || defaults.get(c) == Some(value),
+                "cannot change a historical default"
+            );
+            defaults.insert(c.clone(), value.clone());
+        }
+        ensure!(
+            schema
+                .columns
+                .keys()
+                .all(|c| old.columns.contains_key(c) || defaults.contains_key(c)),
+            "missing column default"
+        );
+        let cmd = Command::AlterTable {
+            table: table.into(),
+            schema: schema.clone(),
+            defaults: defaults.clone(),
+        };
+        ensure!(
+            serde_json::to_vec(&cmd)?.len() <= 32768,
+            "schema exceeds 32 KiB"
+        );
+        self.schemas.insert(table.into(), schema.clone());
+        self.defaults.insert(table.into(), defaults);
+        Ok(cmd)
+    }
     pub fn validate(
         &mut self,
         h: &dyn History,

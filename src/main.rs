@@ -51,6 +51,7 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
             table: String,
             key: String,
         },
+        Range(yearwood::relational::RangeQuery),
         Select {
             version: Version,
             table: String,
@@ -127,6 +128,7 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
             table,
             key,
         } => to_value(db.get(version, &table, &key)?)?,
+        Operation::Range(q) => db.range(&q)?,
         Operation::Select {
             version,
             table,

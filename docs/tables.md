@@ -48,3 +48,19 @@ Run `cargo run --locked --release --example tables`. The [example](../examples/t
 A pre-migration SQLite run used a 256 MB memory limit with swap disabled. Inserts took 1.22 seconds. The 1,000 historical queries and their checks took 1.67 seconds. The process peaked at 27,584 KiB RSS. The main database file used 17,838,080 bytes after reopening. This run used a warm filesystem cache and one indexed integer column. It says little about workloads with heavy updates or large text values.
 
 On redb, one local run under the same memory cap took 1.04 seconds to insert and 313 ms to query and check those rows. Peak RSS reached 39,740 KiB. The file occupied 35,655,680 bytes by length, including unused space.
+
+## Change a schema and join older rows
+
+Use `alter_table` in a write batch. Supply the complete new schema and a typed default for each new column. Existing columns keep their types and historical defaults. You can add or remove indexes. For example, a sales table already has a text customer key and an integer price.
+
+```json
+{"op":"alter_table","table":"sales","schema":{"columns":{"person":"text","price":"integer","paid":"boolean"},"indexes":["price","paid"]},"defaults":{"paid":false}}
+```
+
+Reads at the new version fill in missing values. Earlier versions and sibling branches keep the old schema. The original decision stays intact in `at`. New writes supply every column. Altering a table builds ordered indexes over its visible rows in the same transaction. Budget for a scan and extra index space. Forks alone still copy no rows.
+
+```json
+{"op":"range","version":9,"table":"sales","column":"price","lower":-10,"upper":100,"join":{"column":"person","table":"people"},"limit":20}
+```
+
+The bounds are inclusive. Equal values sort by primary key. Pass the returned `next` pair as `after` at the same version until it returns null. The optional left join looks up a text key in the other table at that version. A missing match gives `joined: null`. A table with only its original equality indexes scans the chosen index. Apply `alter_table` with the same schema to enable ordered seeks.
