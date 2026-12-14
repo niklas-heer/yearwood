@@ -46,3 +46,7 @@ unsafe_code = "forbid"
 [[example]]
 name = "replay"
 required-features = ["disk"]
+
+[[example]]
+name = "pricing"
+required-features = ["disk"]

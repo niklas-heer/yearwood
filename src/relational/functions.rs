@@ -82,9 +82,7 @@ impl Batch<'_> {
         row.context("missing input row")
     }
 
-    pub(super) fn call(&mut self, call: &Invocation) -> Result<Record> {
-        ensure!(call.args.len() <= 32, "too many function inputs");
-        let name = &call.function;
+    fn load_function(&mut self, name: &str) -> Result<&mut Function> {
         if !self.functions.contains_key(name) {
             let r = self
                 .lineage
@@ -93,9 +91,51 @@ impl Batch<'_> {
             let Some(Command::Function { source, .. }) = r.command else {
                 anyhow::bail!("invalid function record")
             };
-            self.functions
-                .insert(name.clone(), Function::compile(name, &source, r.version)?);
+            self.functions.insert(
+                name.to_owned(),
+                Function::compile(name, &source, r.version)?,
+            );
         }
+        self.functions.get_mut(name).context("unknown function")
+    }
+
+    pub(super) fn map(&mut self, name: &str, columns: &[Vec<i64>]) -> Result<Record> {
+        let n = columns.first().context("missing map inputs")?.len();
+        ensure!(
+            (1..=32).contains(&columns.len())
+                && (1..=1024).contains(&n)
+                && (columns.len() + 1) * n <= 4096
+                && columns.iter().all(|c| c.len() == n),
+            "invalid map dimensions"
+        );
+        let function = self.load_function(name)?;
+        let revision = function.revision;
+        let mut results = Vec::with_capacity(n);
+        let mut args = Vec::with_capacity(columns.len());
+        for i in 0..n {
+            args.clear();
+            args.extend(columns.iter().map(|column| HostValue::Int(column[i])));
+            let Value::Integer(value) = function
+                .run(&args)
+                .with_context(|| format!("map row {i}"))?
+            else {
+                anyhow::bail!("map must return integers");
+            };
+            results.push(value);
+        }
+        self.append(
+            Some(Command::Mapped {
+                function: name.to_owned(),
+                revision,
+                columns: columns.to_vec(),
+                results,
+            }),
+            None,
+        )
+    }
+
+    pub(super) fn call(&mut self, call: &Invocation) -> Result<Record> {
+        ensure!(call.args.len() <= 32, "too many function inputs");
         let mut args = Vec::new();
         for arg in &call.args {
             let value = match arg {
@@ -112,7 +152,7 @@ impl Batch<'_> {
             });
         }
         let mut values = self.read_input(&call.target)?;
-        let function = self.functions.get_mut(name).context("unknown function")?;
+        let function = self.load_function(&call.function)?;
         values.insert(call.target.column.clone(), function.run(&args)?);
         let cmd = Command::Applied {
             call: call.clone(),
@@ -137,6 +177,9 @@ impl Command {
     pub(super) fn replay_command(self) -> Option<Self> {
         match self {
             Self::Checkpoint { .. } | Self::WriteReceipt { .. } => None,
+            Self::Mapped {
+                function, columns, ..
+            } => Some(Self::Map { function, columns }),
             Self::Applied { call, .. } => Some(Self::Call { call }),
             other => Some(other),
         }

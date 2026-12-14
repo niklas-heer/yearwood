@@ -140,9 +140,16 @@ impl Database {
                 tip.min(v.value())
             };
             let mut commands = Vec::new();
+            let mut maps = 0;
+            let mut boundary = (through, 0);
             for entry in s.facts.range(through + 1..=end)? {
                 let (v, data) = entry?;
                 ensure!(v.value() == through + 1, "missing source record");
+                // Stop at the preceding commit if combining transactions
+                // would exceed the planner's vector budget.
+                if maps > 0 && s.commits.get(through)?.is_some() {
+                    boundary = (through, commands.len());
+                }
                 through = v.value();
                 let r = decode(through, data.value())?;
                 if !visible
@@ -157,11 +164,21 @@ impl Database {
                             continue;
                         }
                         Command::Rule { .. } if replace.is_none() => continue,
+                        Command::Map { .. } => {
+                            maps += 1;
+                            if maps > MAX_MAPS {
+                                ensure!(boundary.1 > 0, "oversized map transaction");
+                                commands.truncate(boundary.1);
+                                through = boundary.0;
+                                break;
+                            }
+                            commands.push(cmd);
+                        }
                         _ => commands.push(cmd),
                     }
                 }
             }
-            ensure!(through == end, "short replay source");
+            ensure!(through == end || maps > MAX_MAPS, "short replay source");
             let last = s.cursor()?.0;
             let (records, _) = plan(s, last, head, Some(branch), &commands)?;
             let version = last

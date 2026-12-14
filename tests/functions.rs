@@ -123,3 +123,86 @@ fn sparse_diff_has_no_duplicate_additions_or_deletions() -> Result<()> {
     assert_eq!(keys, ["b", "c", "x", "z"]);
     Ok(())
 }
+
+fn prices(n: usize) -> Command {
+    Command::Map {
+        function: "charge".into(),
+        columns: vec![vec![100; n], vec![3; n]],
+    }
+}
+
+#[test]
+fn integer_maps_are_atomic_and_cannot_forge_results() -> Result<()> {
+    let mut db = Memory::default();
+    let mapped = db
+        .write(0, &[function("price * quantity"), prices(2)])?
+        .pop()
+        .unwrap()
+        .command
+        .unwrap();
+    assert!(matches!(&mapped,Command::Mapped{revision:1, results,..} if results==&[300,300]));
+    let broken = Command::Map {
+        function: "charge".into(),
+        columns: vec![vec![4, 5], vec![2, 0]],
+    };
+    assert!(
+        db.write(0, &[function("price / quantity"), prices(1), broken])
+            .is_err()
+    );
+    let ragged = Command::Map {
+        function: "charge".into(),
+        columns: vec![vec![1], vec![]],
+    };
+    for invalid in [prices(0), prices(1025), ragged, mapped] {
+        assert!(db.write(0, &[invalid]).is_err());
+    }
+    assert!(db.write(0, &vec![prices(1); 65]).is_err());
+    assert_eq!(db.head(0)?, 2);
+    Ok(())
+}
+
+#[cfg(feature = "disk")]
+#[test]
+fn vector_budget_splits_pages_only_between_transactions() -> Result<()> {
+    use yearwood::relational::{Database, WriteRequest};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let mut db = Database::create(&path)?;
+    db.write(0, &[function("price * quantity")])?;
+    let request = WriteRequest {
+        branch: 0,
+        id: 999,
+        expected: 1,
+        commands: vec![prices(3); 40],
+    };
+    let receipt = db.write_once(&request)?;
+    let sibling = db.fork(1)?;
+    db.write(sibling, &[prices(1)])?;
+    db.write(0, &vec![prices(3); 40])?;
+    let tip = db.head(0)?;
+    let p = db.start_replay(1, tip, function("price * quantity - 20"))?;
+    let halfway = db.resume_replay(p.branch, 256)?;
+    assert_eq!(halfway.through, receipt.0 + 2);
+    assert_eq!(halfway.version, p.version + 41);
+    drop(db);
+    let mut db = Database::open(&path)?;
+    let end = db.resume_replay(p.branch, 256)?;
+    assert_eq!(end.through, tip);
+    assert_eq!(end.version, halfway.version + 41);
+    assert_eq!(db.write_once(&request)?, receipt);
+    assert!(
+        matches!(db.at(end.version-1)?.command,Some(Command::Mapped{results,..}) if results==[280;3])
+    );
+    assert_eq!(db.head(0)?, tip);
+    let archive = dir.path().join("archive");
+    let copy = dir.path().join("copy");
+    db.export(&archive)?;
+    Database::restore(&archive, &copy)?;
+    assert_eq!(Database::open(&copy)?.cursor()?, db.cursor()?);
+    let replica = dir.path().join("replica");
+    Database::create_replica(&replica)?;
+    let mut reader = Database::open(&replica)?;
+    db.sync(&mut reader)?;
+    assert_eq!(reader.at(end.version - 1)?, db.at(end.version - 1)?);
+    reader.verify()
+}

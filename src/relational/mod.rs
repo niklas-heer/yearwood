@@ -20,6 +20,7 @@ pub type Version = i64;
 pub const ORIGINAL: &str = include_str!("../../original.mr");
 pub const FIXED: &str = include_str!("../../fixed.mr");
 pub const MAX_BATCH: usize = 10_000;
+const MAX_MAPS: usize = 64;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -32,6 +33,17 @@ pub enum Command {
     Function {
         name: String,
         source: String,
+    },
+    /// Apply a pure integer function to independent rows of columnar inputs.
+    Map {
+        function: String,
+        columns: Vec<Vec<i64>>,
+    },
+    Mapped {
+        function: String,
+        revision: Version,
+        columns: Vec<Vec<i64>>,
+        results: Vec<i64>,
     },
     Call {
         call: Invocation,
@@ -139,6 +151,8 @@ impl Record {
                 | Command::Function { .. }
                 | Command::Call { .. }
                 | Command::Applied { .. }
+                | Command::Map { .. }
+                | Command::Mapped { .. }
                 | Command::CreateTable { .. }
                 | Command::Put { .. }
                 | Command::Delete { .. },
@@ -293,7 +307,10 @@ impl<'a> Batch<'a> {
     fn apply(&mut self, cmd: &Command) -> Result<Record> {
         let mut outcome = None;
         match cmd {
-            Command::Checkpoint { .. } | Command::WriteReceipt { .. } | Command::Applied { .. } => {
+            Command::Checkpoint { .. }
+            | Command::WriteReceipt { .. }
+            | Command::Applied { .. }
+            | Command::Mapped { .. } => {
                 anyhow::bail!("reserved record")
             }
             Command::Function { name, source } => {
@@ -301,6 +318,7 @@ impl<'a> Batch<'a> {
                 self.functions
                     .insert(name.clone(), functions::Function::compile(name, source, v)?);
             }
+            Command::Map { function, columns } => return self.map(function, columns),
             Command::Call { call } => return self.call(call),
             Command::CreateTable { .. } | Command::Put { .. } | Command::Delete { .. } => {
                 self.tables
@@ -387,6 +405,14 @@ fn plan(
     commands: &[Command],
 ) -> Result<(Vec<Record>, Vec<Record>)> {
     ensure!(commands.len() <= MAX_BATCH, "batch too large");
+    ensure!(
+        commands
+            .iter()
+            .filter(|c| matches!(c, Command::Map { .. }))
+            .count()
+            <= MAX_MAPS,
+        "too many maps in a transaction"
+    );
     let mut batch = Batch::new(
         history,
         base,
