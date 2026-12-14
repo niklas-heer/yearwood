@@ -53,7 +53,7 @@ Successful writes return a [retry receipt](coordination.md). If a response goes 
 
 ## Ordering and limits
 
-The client reads the shard tip, catches up its replica and checks the requested branch head before planning. It sends an [etcd transaction](https://etcd.io/docs/v3.6/learning/api/#transaction) that compares the previous tip and checks that no successor exists. The transaction writes the complete commit and new tip together. A lost comparison causes a refresh. The local file stays unchanged until the client learns of a committed decision. Independent clients can recover the same prefix without rerunning Morrow.
+The client reads the shard tip and storage placement together, catches up its replica and checks the requested branch head before planning. It sends an [etcd transaction](https://etcd.io/docs/v3.6/learning/api/#transaction) that checks the previous tip, placement and absence of a successor. The transaction publishes the commit or its verified address together with the new tip. A lost comparison causes a refresh. The local file stays unchanged until the client learns of a committed decision. Independent clients can recover the same prefix without rerunning Morrow.
 
 - Add shards by assigning independent databases to separate groups in the configuration. Choose a shard directly or use [tenant placement](#place-independent-histories-automatically). Branch IDs, receipts and transactions stay inside it. For atomic writes and automatic moves across groups, create a [partitioned database](partitions.md).
 - The default transport needs Python 3 and limits an inline commit to 768 KiB of compact JSON before base64 encoding. Large embedded commits may exceed this limit. Test seeding before switching clients.
@@ -90,6 +90,22 @@ Add groups to the placement list to accept new databases. Existing assignments s
 
 The directory must have quorum when a client resolves a tenant. Back up the directory with its assignments. Replacing it with an empty directory could split a tenant across groups. These names separate histories. All authorized etcd clients still need to trust one another.
 
+## Spread a seeded history across groups
+
+After [seeding a local file](#connect-a-client), you can keep the shard running while distributing its table rows across groups. The coordinator stays on its original group. All clients keep the same scope, logical commit order, branch numbers and retry receipts.
+
+Upgrade every client and service first. Add both groups to `shards` and set `"placement":["east","west"]`. Keep the old groups and any object buckets accessible until the copy finishes and existing readers have caught up. Run this operator command from a trusted client. Use a shard name or an existing tenant name such as `@shop7`.
+
+```sh
+yearwood cluster config.json east east.db '{"op":"repartition","buckets":2,"limit":64}'
+```
+
+Repeat the command until `ready` is true. Each invocation moves up to `limit` commits (1 to 1,024). The reply shows `copied` for this invocation, the last version moved in `through` and the original cutoff in `end`. New writes go to the selected groups as soon as the coordinator records the cutoff. Concurrent appends leave `end` unchanged. The client verifies each old commit at its new location before updating that address and the checkpoint together. If a target is unavailable, restore access and run the same command again. Switching targets starts a fresh pass.
+
+Choose 1 to 32 [storage buckets](partitions.md#spread-existing-rows-across-groups). Table puts, deletes and Morrow results follow the row key. Other records, including vector calculations, use bucket zero. Each target group uses its configured object store or holds fragments in etcd. Allow 768 KiB per inline fragment and 64 MiB per assembled commit. For large histories, configure object storage on every target before starting. Keep the bucket assigned to each group stable. The operator command checks group identity. It cannot guarantee that future writes will fit.
+
+A fresh replica still reads the entire history. Check it with `yearwood verify` and compare its cursor with the source before retiring a group. Keep the original coordinator running. Use [coordinated backup and restore](#recover-a-coordinated-history) to move the coordinator to a different namespace. The `cluster-serve` endpoint refuses placement changes.
+
 ## Keep large commits in object storage
 
 Add an `objects` field inside the chosen shard configuration. For a test with an existing [Moto bucket](s3.md), use the following value.
@@ -98,7 +114,7 @@ Add an `objects` field inside the chosen shard configuration. For a test with an
 {"bucket":"cluster-objects","endpoint_url":"http://127.0.0.1:5000"}
 ```
 
-For regional S3 use `aws_region` in place of `endpoint_url`. Both modes need uv and boto3. Each new commit uses one or more immutable objects under `commits/sha256/`. The client checks the stored bytes before publishing the digest and size in etcd. Readers check both before applying a commit. Existing inline entries remain readable. Each object holds up to 8 MiB. The transport accepts up to eight parts per commit, or 64 MiB of compact JSON with non-ASCII characters escaped. For multiple parts it checks each part and the assembled length and digest. Allow memory for the complete transaction on both sides. Larger embedded transactions still need offline transfer.
+For regional S3 use `aws_region` in place of `endpoint_url`. If any group in the configuration uses object storage, install uv on every client. Yearwood uses it to run boto3. Each new commit uses one or more immutable objects under `commits/sha256/`. The client checks the stored bytes before publishing the digest and size in etcd. Readers check both before applying a commit. Existing inline entries remain readable. Each object holds up to 8 MiB. The transport accepts up to eight parts per commit, or 64 MiB of compact JSON with non-ASCII characters escaped. For multiple parts it checks each part and the assembled length and digest. Allow memory for the complete transaction on both sides. Larger embedded transactions still need offline transfer.
 
 Keep the bucket available to every client and protect it separately from the directory and etcd keys. A lost comparison can leave an unused object. Yearwood never deletes one. A missing object stops a replica at the last verified commit. Repair it from a trusted copy with the same digest. The bucket now holds live history. Take independent backups.
 

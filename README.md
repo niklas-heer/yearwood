@@ -37,7 +37,7 @@ You can also [replay 100 million orders](docs/pricing.md) and export customer re
 - [Create a shop and replay bookings](docs/relational.md) through the embedded Rust API or the JSON CLI.
 - [Run a writer and local read replicas](docs/service.md) with the same executable.
 - [Retry an atomic batch and wait for a second copy](docs/coordination.md).
-- [Coordinate authenticated writes across shards](docs/cluster.md) with etcd. [Try two service endpoints](docs/cluster.md#serve-a-shard-to-application-clients) for automatic client failover.
+- [Coordinate authenticated writes](docs/cluster.md) with etcd and [spread an existing history across groups](docs/cluster.md#spread-a-seeded-history-across-groups). [Try two service endpoints](docs/cluster.md#serve-a-shard-to-application-clients) for automatic client failover.
 - [Update rows on separate storage groups atomically](docs/partitions.md), pin a snapshot and replay a new Morrow function across the groups.
 - [Recover a whole cluster history](docs/cluster.md#recover-a-coordinated-history) with its branch receipts, pins and referenced objects.
 - [Export and restore a history](docs/relational.md#archive-and-verify-a-history) or [back up a live writer to S3](docs/s3.md).

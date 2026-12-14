@@ -326,6 +326,31 @@ def test(work, exe, east, west, objects):
     assert call(b, batch(4, after))[0] == after + 2
     assert call(a, head) == after + 2
     assert call(c, head, "west") == 2
+    # The first commit originated in an embedded file. Repartition a
+    # page, append to the new placement, then continue from another client.
+    config.write_text(
+        json.dumps({"placement": ["east", "west"], "shards": {"east": east.config(), "west": west.config()}})
+    )
+    split = {"op": "repartition", "buckets": 2, "limit": 1}
+    wrong = json.loads(config.read_text())
+    wrong["shards"]["west"]["cluster_id"] = "1"
+    bad.write_text(json.dumps(wrong))
+    assert "unexpected etcd cluster" in call(a, split, settings=bad, fail=True)
+    initial = call(a, split)
+    assert not initial["ready"] and initial["through"] == 1
+    assert {g["group"] for g in initial["home"]["buckets"]} == {"east", "west"}
+    later = call(a, {"op": "fork", "id": 9999, "from": 1})
+    assert later > initial["end"]
+    final = call(b, {**split, "limit": 1024})
+    assert final["ready"] and final["end"] == initial["end"]
+    assert call(b, split)["copied"] == 0
+    rebuilt = work / "rebuilt"
+    subprocess.run([exe, "replica", rebuilt], check=True)
+    assert call(rebuilt, {"op": "fork", "id": 9999, "from": 1}) == later
+    assert call(rebuilt, batch(winner, 1)) == cursor
+    assert call(rebuilt, {"op": "cursor"}) == call(a, {"op": "cursor"})
+    subprocess.run([exe, "verify", rebuilt], check=True)
+    print("Seeded history, new fork during redistribution and cold reconstruction passed", flush=True)
     recovered = work / "recovered"
     subprocess.run([exe, "replica", recovered], check=True)
     backup = work / "coordinated"
@@ -344,7 +369,8 @@ def test(work, exe, east, west, objects):
     assert restored(fork) == branch and restored(start) == p and restored(head) == after + 2
     assert restored(first_page) == page
     assert restored(batch(winner, 1)) == cursor
-    assert restored(batch(1000, after + 2))[0] == after + 4
+    assert restored({"op": "repartition", "buckets": 2})["ready"]
+    assert restored(batch(1000, after + 2))[0] == later + 2
     assert call(b, head) == after + 2
     print("Coordinated restore into a fresh tenant and durable branch IDs passed", flush=True)
     routing = {"directory": "east", "placement": ["east"], "shards": {"east": east.config(), "west": west.config()}}
@@ -427,6 +453,7 @@ def check_gateways(work, exe, group):
             assert b"expected cluster scope" in request(endpoints, write, scope + "x", True)
             assert request(first, {"op": "head", "branch": 0}) == 0
             assert b"operator operation" in request(first, {"op": "seed"}, fail=True)
+            assert b"operator operation" in request(first, {"op": "repartition", "buckets": 2}, fail=True)
             receipt = request(first, write)
             assert receipt[0] == 2
         # The first endpoint is now dead. The other replica must catch up
@@ -543,6 +570,13 @@ def check_objects(work, exe, group, call):
         )
         assert receipt[0] > 300
         assert call(other, head, "big", config) == receipt[0]
+        settings = json.loads(config.read_text())
+        settings["placement"] = ["big"]
+        config.write_text(json.dumps(settings))
+        split = {"op": "repartition", "buckets": 2}
+        assert call(reader, split, "big", config)["ready"]
+        # The coordinated backup must reconstruct the >8 MiB commit from
+        # row groups before the source bucket is emptied.
         client.create_bucket(Bucket="backups")
         opts = ["--cluster-config", config, "--endpoint-url", url]
         manifest = subprocess.check_output(

@@ -27,10 +27,8 @@ impl Transport {
         let objects = settings["shards"]
             .as_object()
             .context("missing shards")?
-            .iter()
-            .any(|(name, group)| {
-                (shard.starts_with(['@', '+']) || name == shard) && group.get("objects").is_some()
-            });
+            .values()
+            .any(|group| group.get("objects").is_some());
         let mut runtime = if objects {
             let mut uv = Command::new("uv");
             uv.args(["run", "--no-project", "--with", "boto3==1.44.23", "python"]);
@@ -168,6 +166,9 @@ fn execute(db: &mut Database, transport: &mut Transport, mut request: Value) -> 
         .get("op")
         .and_then(Value::as_str)
         .context("expected operation")?;
+    if op == "repartition" {
+        return transport.call(request);
+    }
     if op == "placement" {
         return transport.call(json!({"op":"placement"}));
     }
@@ -285,7 +286,7 @@ pub fn serve(config: String, shard: String, path: &Path, address: &str) -> Resul
             }
             match op {
                 "identity" => return Ok(json!(scope)),
-                "seed" | "placement" => bail!("operator operation"),
+                "seed" | "placement" | "repartition" => bail!("operator operation"),
                 _ => {}
             }
             let mut transport = match session.take() {

@@ -118,6 +118,8 @@ def valid_name(name):
 
 class Shard:
     def __init__(self, path, name, config, tenant=None, directory=False):
+        self.path = path
+        self.bodies = self.target = None
         self.name = valid_name(name)
         self.prefix = f"/yearwood/{name}/" if tenant is None else f"/yearwood-tenants/{valid_name(tenant)}/"
         self.objects = Objects(config["objects"]) if "objects" in config and not directory else None
@@ -184,20 +186,107 @@ class Shard:
             return None
         return json.loads(base64.b64decode(result["kvs"][0]["value"], validate=True))
 
+    def read_many(self, *keys):
+        result = self.request("txn", {"success": [{"request_range": {"key": k}} for k in keys]})
+        return [
+            decode_value(kvs[0]) if (kvs := part["response_range"].get("kvs")) else None for part in result["responses"]
+        ]
+
+    def head(self):
+        # Pin the routing decision alongside the tip. Even a writer that
+        # cached a previous placement must compare it before publishing.
+        tip, self.target = self.read_many(self.tip, self.key("storage"))
+        return tip
+
+    def storage(self):
+        if self.bodies is None:
+            self.bodies = Bodies(self.path, self.name, self.prefix, objects=True)
+        return self.bodies
+
+    def load(self, entry):
+        if entry is None:
+            raise ValueError("missing shard commit")
+        if "home" in entry:
+            return self.storage().fetch(entry["home"], entry["address"])
+        if "object" in entry:
+            if not self.objects:
+                raise ValueError("this history requires the configured object store")
+            return json.loads(self.objects.get(entry["object"]))
+        return entry
+
+    def locate(self, commit):
+        return {"home": self.target, "address": self.storage().stage(self.target, commit)}
+
+    def repartition(self, message):
+        count, limit = move_options(message)
+        target = self.storage().home(0, count)
+        placement = self.key("storage")
+        progress = self.key("move")
+        tip, self.target, page = self.read_many(self.tip, placement, progress)
+        if not tip:
+            raise ValueError("seed or write the history first")
+        if self.target != target:
+            # Check every destination's TLS and cluster identity before
+            # routing any live writer to the new groups.
+            checked = set()
+            for group in target.get("buckets", [target]):
+                if group["group"] not in checked:
+                    self.storage().client(group).read(placement)
+                    checked.add(group["group"])
+            # Switch incoming writes first. Commits up to this exact tip
+            # remain readable at their individual locations while we move.
+            page = {"through": 0, "end": tip[0]}
+            result = self.request(
+                "txn",
+                {
+                    "compare": [check(self.tip, tip), check(placement, self.target)],
+                    "success": [entry(placement, target), entry(progress, page)],
+                },
+            )
+            if not result.get("succeeded"):
+                raise ValueError("concurrent write or migration, retry")
+            self.target = target
+        copied = 0
+        while page["through"] < page["end"] and copied < limit:
+            key = self.key(str(page["through"]))
+            commit = self.load(self.read(key))
+            after = commit["records"][-1]["version"]
+            if not page["through"] < after <= page["end"]:
+                raise ValueError("invalid shard commit boundary")
+            next_page = {**page, "through": after}
+            # Only the physical address changes. Publish it and the
+            # checkpoint atomically after reading back the entire commit.
+            result = self.request(
+                "txn",
+                {
+                    "compare": [check(placement, target), check(progress, page)],
+                    "success": [entry(key, self.locate(commit)), entry(progress, next_page)],
+                },
+            )
+            if not result.get("succeeded"):
+                raise ValueError("concurrent migration, retry")
+            page = next_page
+            copied += 1
+        return {**page, "home": target, "copied": copied, "ready": page["through"] == page["end"]}
+
     def publish(self, message):
         base = message["base"]
-        data = canonical(message["commit"])
-        if self.objects:
-            data = self.objects.put(data)
-        elif len(data) > 768 * 1024:
-            raise ValueError("commit exceeds the 768 KiB cluster limit")
+        if self.target:
+            data = canonical(self.locate(message["commit"]))
+        else:
+            data = canonical(message["commit"])
+            if self.objects:
+                data = self.objects.put(data)
+            elif len(data) > 768 * 1024:
+                raise ValueError("commit exceeds the 768 KiB cluster limit")
         key = self.key(str(base[0] if base else 0))
-        check = (
+        condition = (
             {"target": "VERSION", "version": "0"} if not base else {"target": "VALUE", "value": encode(canonical(base))}
         )
         transaction = {
             "compare": [
-                {"key": self.tip, "result": "EQUAL", **check},
+                {"key": self.tip, "result": "EQUAL", **condition},
+                check(self.key("storage"), self.target),
                 {"key": key, "result": "EQUAL", "target": "VERSION", "version": "0"},
             ],
             "success": [
@@ -217,16 +306,11 @@ class Shard:
         if message["op"] == "branch_reply":
             return self.read(self.key("branches/" + str(message["id"])))
         if message["op"] == "head":
-            return self.read(self.tip)
+            return self.head()
+        if message["op"] == "repartition":
+            return self.repartition(message)
         if message["op"] == "next":
-            record = self.read(self.key(str(message["after"])))
-            if record is None:
-                raise ValueError("missing shard commit")
-            if "object" in record:
-                if not self.objects:
-                    raise ValueError("this history requires the configured object store")
-                return json.loads(self.objects.get(record["object"]))
-            return record
+            return self.load(self.read(self.key(str(message["after"]))))
         if message["op"] == "publish":
             return self.publish(message)
         raise ValueError("unknown cluster operation")
@@ -242,19 +326,26 @@ def check(key, value=None):
     return {"key": key, "result": "EQUAL", "target": "VALUE", "value": encode(canonical(value))}
 
 
-class Partitions:
-    def __init__(self, path, name):
+def move_options(msg):
+    count = msg["buckets"]
+    limit = msg.get("limit", 64)
+    if type(count) is not int or not 1 <= count <= 32 or type(limit) is not int or not 1 <= limit <= 1024:
+        raise ValueError("expected 1 to 32 buckets and a limit of 1 to 1024 commits")
+    return count, limit
+
+
+class Bodies:
+    """Immutable row fragments shared by shard and partition transports."""
+
+    def __init__(self, path, name, prefix, objects=False):
         self.path = path
         config = json.loads(path.read_text())
         self.shards = config["shards"]
-        self.pool = sorted(set(config["placement"]))
-        self.automatic = config.get("auto_rebalance") is True
+        self.pool = sorted(set(config.get("placement", [])))
         self.name = valid_name(name)
-        directory = config["directory"]
-        self.router = Shard(path, directory, self.shards[directory], directory=True)
-        self.prefix = f"/yearwood-partitions/{self.name}/"
+        self.prefix = prefix
         self.clients = {}
-        self.layout = self.key("count")
+        self.objects = objects
 
     def key(self, suffix):
         return encode((self.prefix + suffix).encode())
@@ -268,6 +359,10 @@ class Partitions:
             reverse=True,
         )
         homes = [{"group": name, "cluster": str(self.shards[name]["cluster_id"])} for name in ranked]
+        if self.objects:
+            for home in homes:
+                if "objects" in self.shards[home["group"]]:
+                    home["objects"] = True
         if count == 1:
             return homes[0]
         return {"buckets": [homes[j % len(homes)] for j in range(count)]}
@@ -275,37 +370,30 @@ class Partitions:
     def client(self, home):
         group = home["group"]
         if group not in self.clients:
-            self.clients[group] = Shard(self.path, group, self.shards[group])
+            self.clients[group] = Shard(self.path, group, self.shards[group], directory=not self.objects)
         client = self.clients[group]
         if client.cluster != home["cluster"]:
             raise ValueError("partition cluster identity changed")
+        if home.get("objects") and client.objects is None:
+            raise ValueError("this storage group requires the configured object store")
         return client
 
-    def cas(self, checks, writes):
-        return self.router.request("txn", {"compare": checks, "success": writes}).get("succeeded", False)
-
-    def state(self, with_revision=False):
-        n = self.router.read(self.layout)
-        if type(n) is not int or not 1 <= n <= 32:
-            raise ValueError("create the partitioned database first")
-        reads = [{"request_range": {"key": self.key(f"part/{i}")}} for i in range(n)]
-        response = self.router.request("txn", {"success": reads})
-        bases = [
-            json.loads(base64.b64decode(r["response_range"]["kvs"][0]["value"], validate=True))
-            for r in response["responses"]
-        ]
-
-        return (bases, response["header"]["revision"]) if with_revision else bases
-
     def read_body(self, home, digest):
-        data = self.client(home).read(self.key("data/" + digest))
+        data = self.client(home).read(self.key(("object/" if home.get("objects") else "data/") + digest))
+        if home.get("objects") and data is not None:
+            data = json.loads(self.client(home).objects.get(data["object"]))
         if data is None or hashlib.sha256(canonical(data)).hexdigest() != digest:
             raise ValueError("missing or damaged partition payload")
         return data
 
     def put_body(self, home, data):
-        digest = hashlib.sha256(canonical(data)).hexdigest()
-        key = self.key("data/" + digest)
+        raw = canonical(data)
+        digest = hashlib.sha256(raw).hexdigest()
+        if home.get("objects"):
+            data = json.loads(self.client(home).objects.put(raw))
+        elif len(raw) > 768 * 1024:
+            raise ValueError("storage fragment exceeds 768 KiB, configure an object store")
+        key = self.key(("object/" if home.get("objects") else "data/") + digest)
         self.client(home).request("txn", {"compare": [check(key)], "success": [entry(key, data)]})
         return digest
 
@@ -338,7 +426,9 @@ class Partitions:
 
     def stage(self, home, data):
         raw = canonical(data)
-        if len(raw) > 768 * 1024:
+        if self.objects and len(raw) > MAX_BODY * MAX_PARTS:
+            raise ValueError("commit exceeds the 64 MiB object transport limit")
+        if not self.objects and len(raw) > 768 * 1024:
             raise ValueError("partition commit exceeds 768 KiB")
         if "buckets" not in home:
             digest = self.put_body(home, data)
@@ -355,6 +445,32 @@ class Partitions:
         # Verify the complete commit, including objects left by an interrupted move.
         self.fetch(home, digest)
         return digest
+
+
+class Partitions(Bodies):
+    def __init__(self, path, name):
+        super().__init__(path, name, f"/yearwood-partitions/{name}/")
+        config = json.loads(path.read_text())
+        self.automatic = config.get("auto_rebalance") is True
+        directory = config["directory"]
+        self.router = Shard(path, directory, self.shards[directory], directory=True)
+        self.layout = self.key("count")
+
+    def cas(self, checks, writes):
+        return self.router.request("txn", {"compare": checks, "success": writes}).get("succeeded", False)
+
+    def state(self, with_revision=False):
+        n = self.router.read(self.layout)
+        if type(n) is not int or not 1 <= n <= 32:
+            raise ValueError("create the partitioned database first")
+        reads = [{"request_range": {"key": self.key(f"part/{i}")}} for i in range(n)]
+        response = self.router.request("txn", {"success": reads})
+        bases = [
+            json.loads(base64.b64decode(r["response_range"]["kvs"][0]["value"], validate=True))
+            for r in response["responses"]
+        ]
+
+        return (bases, response["header"]["revision"]) if with_revision else bases
 
     def migrate(self, i, old, target, budget):
         # A concurrent append cannot change an already verified prefix.
@@ -430,11 +546,7 @@ class Partitions:
         if op == "rebalance":
             return self.rebalance()
         if op == "repartition":
-            count = msg["buckets"]
-            limit = msg.get("limit", 64)
-            if type(count) is not int or not 1 <= count <= 32 or type(limit) is not int or not 1 <= limit <= 1024:
-                raise ValueError("expected 1 to 32 buckets and a limit of 1 to 1024 commits")
-            return self.rebalance(count, limit)
+            return self.rebalance(*move_options(msg))
         if op == "next":
             edge = self.router.read(self.key(f"edge/{msg['part']}/{msg['after']}"))
             return self.fetch(msg["home"], edge["digest"])
