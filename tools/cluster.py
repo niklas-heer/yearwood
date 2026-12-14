@@ -455,7 +455,8 @@ class Partitions(Bodies):
         self.automatic = config.get("auto_rebalance") is True
         directory = config["directory"]
         self.router = Shard(path, directory, self.shards[directory], directory=True)
-        self.layout = self.key("count")
+        self.layout = self.anchor = self.key("count")
+        self.marker = None
 
     def cas(self, checks, writes):
         return self.router.request("txn", {"compare": checks, "success": writes}).get("succeeded", False)
@@ -540,7 +541,7 @@ class Partitions(Bodies):
                 entry(self.key(f"part/{i}"), {"home": self.home(i), "epoch": 0, "tip": None}) for i in range(n)
             ]
             if not self.cas([check(self.layout)], writes) and self.router.read(self.layout) != n:
-                raise ValueError("partition count is immutable")
+                raise ValueError("use resize to change the partition count")
             return self.state()
         if op == "state":
             return self.rebalance() if self.automatic else self.state()
@@ -558,7 +559,7 @@ class Partitions(Bodies):
             point = self.router.read(receipt)
             if point is None or point.get("kind") != "pin":
                 raise ValueError("unknown snapshot ID")
-            return point["tips"]["snapshot"]
+            return point.get("point", point["tips"]["snapshot"])
         prior = self.router.read(receipt)
         if prior:
             if prior["hash"] != msg["hash"]:
@@ -568,8 +569,8 @@ class Partitions(Bodies):
             return None
         if op != "publish":
             raise ValueError("unknown partition operation")
-        checks = [check(receipt)]
-        writes = []
+        checks = [check(receipt), check(self.anchor, self.marker)]
+        writes = [entry(self.key("latest"), msg["id"])]
         tips = {}
         for i, base in enumerate(msg.get("guard", [])):
             checks.append(check(self.key(f"part/{i}"), base))
@@ -645,6 +646,8 @@ def bind_generation(scope):
     owner = scope.router if partitioned else scope
     root = scope.layout if partitioned else scope.tip
     marker = owner.read(root)
+    if partitioned:
+        scope.marker = marker
     if isinstance(marker, dict):
         generation = marker["generation"]
         if not re.fullmatch("[0-9a-f]{32}", generation):
@@ -773,11 +776,77 @@ class Recovery:
             for suffix, value in msg["page"]:
                 if not any(suffix.startswith(p) and re.fullmatch("[0-9]+", suffix[len(p) :]) for p in self.names):
                     raise ValueError("unexpected coordinator key")
+                if self.partitioned and value.get("kind") == "resize":
+                    for base in self.bases:
+                        base["layout"] = self.generation
                 writes.append(entry(self.scope.key(suffix), value))
             return self.owner.request("txn", {"success": writes}).get("succeeded", False)
         if op == "finish":
             return self.publish()
         raise ValueError("invalid recovery operation")
+
+
+class Resize:
+    """Build new independent logs without exposing partial projections."""
+
+    def __init__(self, source, request):
+        self.source = source
+        self.request = request
+        self.latest = source.key("latest")
+        last = source.router.read(self.latest)
+        old, revision = source.state(with_revision=True)
+        if old != request["bases"]:
+            raise ValueError("concurrent change, retry resize")
+        # Pins do not advance a partition. Fence them as well as all tips.
+        self.guards = [
+            check(source.anchor, source.marker),
+            check(self.latest, last),
+            check(source.key(f"receipt/{request['id']}")),
+        ]
+        self.guards.extend(check(source.key(f"part/{i}"), base) for i, base in enumerate(old))
+        self.pages = Recovery(source).metadata(revision)
+        self.target = Partitions(source.path, source.name)
+        self.generation = secrets.token_hex(16)
+        self.target.prefix += f"generation/{self.generation}/"
+        self.target.layout = self.target.key("count")
+        self.loader = Recovery(self.target)
+        self.loader.bases = [
+            {"home": self.target.home(i), "epoch": 0, "tip": None, "layout": self.generation}
+            for i in range(request["count"])
+        ]
+
+    def call(self, msg):
+        target = self.target
+        op = msg["op"]
+        if op == "resize_metadata":
+            page = next(self.pages, [])
+            if page and not target.cas([], [entry(target.key(key), value) for key, value in page]):
+                raise ValueError("metadata copy failed")
+            return page
+        if op == "resize_stage":
+            return self.loader.stage(msg)
+        if op == "resize_point":
+            key = target.key(f"receipt/{msg['id']}")
+            pin = target.router.read(key)
+            if not pin or pin["kind"] != "pin":
+                raise ValueError("unknown source pin")
+            return target.cas([], [entry(key, {**pin, "point": msg["point"]})])
+        if op == "resize_branch":
+            return target.cas([], [entry(target.key(f"branch/{msg['id']}"), msg["branch"])])
+        if op != "resize_finish":
+            raise ValueError("unknown resize operation")
+        bases = self.loader.bases
+        if [b["tip"] for b in bases] != msg["tips"]:
+            raise ValueError("wrong projected tips")
+        reply = {"layout": self.generation, "count": len(bases)}
+        receipt = {"kind": "resize", "hash": self.request["hash"], "tips": reply}
+        writes = [entry(target.layout, len(bases)), entry(target.key(f"receipt/{self.request['id']}"), receipt)]
+        writes.extend(entry(target.key(f"part/{i}"), base) for i, base in enumerate(bases))
+        if not target.cas([check(target.layout)], writes):
+            raise ValueError("layout already staged")
+        if not self.source.cas(self.guards, [entry(self.source.anchor, {"generation": self.generation})]):
+            raise ValueError("concurrent change, retry resize")
+        return reply
 
 
 class ReplicaImage:
@@ -863,7 +932,10 @@ def main():
                 bind_generation(shard)
             if op in ("capture", "recover"):
                 shard = Recovery(shard)
-        if message["op"] in ("save_image", "load_image"):
+        if message["op"] == "resize_begin":
+            shard = Resize(shard, message)
+            result = True
+        elif message["op"] in ("save_image", "load_image"):
             image = ReplicaImage(shard, message["part"])
             path = Path(message["path"])
             result = image.save(path, message["cursor"]) if message["op"] == "save_image" else image.load(path)

@@ -1,6 +1,7 @@
 //! Keep independent transactions local. A remote read needs one ordering
 //! point on every partition, including those with no application writes.
 use super::*;
+mod resize;
 
 const BROADCAST: u8 = 32;
 
@@ -21,8 +22,12 @@ fn destination(cmd: &Command, n: usize) -> Result<(u8, bool)> {
         Command::Put { key, .. } | Command::Delete { key, .. } => {
             return Ok((route(key, n) as u8, false));
         }
-        Command::Call { call } => (route(&call.target.key, n), &call.args),
-        Command::Require { args, .. } => (args.iter().find_map(cell_part).unwrap_or(0), args),
+        Command::Applied { call, .. } | Command::Call { call } => {
+            (route(&call.target.key, n), &call.args)
+        }
+        Command::Checked { args, .. } | Command::Require { args, .. } => {
+            (args.iter().find_map(cell_part).unwrap_or(0), args)
+        }
         _ => anyhow::bail!("expected a table mutation, function, call or require"),
     };
     Ok((
@@ -125,6 +130,12 @@ impl Database {
             "supply one expected version per partition"
         );
         ensure!(!commands.is_empty(), "empty transaction");
+        ensure!(
+            !commands
+                .iter()
+                .any(|cmd| matches!(cmd, Command::Applied { .. } | Command::Checked { .. })),
+            "reserved record"
+        );
         for (i, s) in sources.iter().enumerate() {
             ensure!(
                 s.head(branches[i])? == expected[i],

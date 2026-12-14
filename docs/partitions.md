@@ -20,7 +20,7 @@ A scan without a pin captures all tips in one directory transaction. To continue
 
 ## Move data
 
-The logical partition count stays fixed from 1 to 32. You can [split the rows within each partition](#spread-existing-rows-across-groups) as the database grows. The client uses rendezvous hashing to place each partition. Change the placement list to add or drain a storage group. Keep the old credentials and endpoints available during the move. Run `yearwood partition config.json demo cache '{"op":"rebalance"}'` or enable `"auto_rebalance":true` for migration on the next state lookup. Keep placement settings consistent across clients.
+You can [resize the logical partition count](#change-the-logical-partition-count) from 1 to 32. You can [split the rows within each partition](#spread-existing-rows-across-groups) as the database grows. The client uses rendezvous hashing to place each partition. Change the placement list to add or drain a storage group. Keep the old credentials and endpoints available during the move. Run `yearwood partition config.json demo cache '{"op":"rebalance"}'` or enable `"auto_rebalance":true` for migration on the next state lookup. Keep placement settings consistent across clients.
 
 The client copies and checks immutable payloads, then changes the home only if the previous home, epoch and tip still match. A competing write or move may require a retry. Each move increments the epoch. Old readers can finish on the previous group while it remains available. Check the new state and rebuild an empty cache before retiring a group. Keep the directory running.
 
@@ -81,3 +81,23 @@ Upgrade all clients before the first remote read. Yearwood saves the cell refere
 Pin the source before and after the commands you want to recompute. Pass the two pin IDs to `start_replay` as `from` and `tip` along with an unused `id` and a replacement function. That ID names the replay branch. Use `{"op":"resume_replay","branch":8,"id":9,"limit":100}` with your branch number. Each new page needs a fresh ID. Retry a lost response with its original ID, even if another client has advanced further.
 
 When a partition reaches a remote read, it waits for the others to finish earlier transactions. The next page recomputes the whole transaction in its original order, even if it exceeds the requested page size. The coordinator publishes each page and its receipt together. Reads and ordinary writes on the new branch stay blocked until every partition is ready. This prevents a reader seeing half a recalculation. The [test](../tools/test_partitions.py) runs two successive multiplications on two keys. It changes the factor from two to three and resumes with a fresh cache. Both amounts change from 40 to 90 on the fork.
+
+## Change the logical partition count
+
+Use `resize` to change how many independent histories own keys. Use [storage buckets](#spread-existing-rows-across-groups) when you only need more disk capacity. Upgrade all clients first. Finish pending replays and take a [coordinated backup](cluster.md#recover-a-coordinated-history). Choose a quiet period. Readers can continue, but a write or pin during the rebuild can force a retry.
+
+For example, grow a two-partition database to three. Give the operation an unused request ID. Retry a lost reply with exactly the same request.
+
+```sh
+yearwood partition config.json demo cache '{"op":"resize","id":80,"count":3}'
+yearwood partition config.json demo cache '{"op":"state"}'
+yearwood partition config.json demo cache '{"op":"head"}'
+```
+
+The count can grow or shrink between 1 and 32. Each partition in `state` now has a `layout` string. Include that value as a top-level field in every new `transact` request, along with one expected head per partition. Read the layout before fetching the heads. A stale layout fails even if the partition count later returns to its old value. An exact retry still returns the original receipt.
+
+Yearwood verifies each source history and builds new indexes in private files. It copies recorded results without executing Morrow and translates function revisions and fork parents. It preserves the order of dependent commands. Independent writes can change order and the new local logs use different commit boundaries. A single directory transaction switches all branches and pins together.
+
+Branch IDs and named pins survive. Use `at` with the original pin ID. Old scan arrays, local versions and digests belong to the previous layout. Restart pagination after a resize. For a permanent reference to the original bytes, retain the backup. A restore of a resized database assigns a fresh layout.
+
+Allow temporary disk space for both layouts. The coordinator retains retired generations and abandoned copies. Resizing reads all historical records and can revisit sibling branches. The copy restarts after interruption. Check the new state and create fresh [replica checkpoints](cluster.md#start-a-replica-from-a-checkpoint) before opening many new clients.

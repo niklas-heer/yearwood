@@ -10,7 +10,7 @@ from pathlib import Path
 
 from test_cluster import Group
 
-from cluster import Partitions
+from cluster import Partitions, Resize, bind_generation, check, entry
 
 
 def exercise(root, exe, east, west):
@@ -47,8 +47,8 @@ def exercise(root, exe, east, west):
     subprocess.run([*restore, digest], check=True, timeout=30)
     assert subprocess.run([*restore, digest], capture_output=True, check=False).returncode
 
-    def recovered(data):
-        return run(data, name="copy", cache="after-restore")
+    def recovered(data, **kwargs):
+        return run(data, name="copy", cache="after-restore", **kwargs)
 
     assert recovered({"op": "scan", "table": "orders", "branch": 8})["rows"] == {
         "a": {"amount": 90},
@@ -59,12 +59,66 @@ def exercise(root, exe, east, west):
     assert recovered({"op": "fork", "id": 12, "from": 5})["branch"] == 12
     # Finish a second replay from the archived checkpoint. Its source is
     # itself a replay, so the remote references must have survived twice.
+    expand = {"op": "resize", "count": 3, "id": 27}
+    recovered(expand, fail=True)
     assert recovered({"op": "resume_replay", "id": 26, "branch": 25})["ready"]
     assert recovered({"op": "scan", "table": "orders", "branch": 25})["rows"] == {
         "a": {"amount": 2560},
         "d": {"amount": 640},
     }
     print("Partitioned backup, pinned history, branch receipts and new writes passed")
+    scan_orders = {"op": "scan", "table": "orders"}
+    snapshots = {b: recovered({**scan_orders, "branch": b})["rows"] for b in (0, 6, 8, 12, 16, 25)}
+    old_pin = recovered({"op": "pin", "id": 2})
+    result = recovered(expand)
+    assert result["count"] == 3 and recovered(expand) == result
+    assert len(recovered({"op": "head"})) == 3
+    assert recovered({"op": "pin", "id": 2}) == old_pin
+    assert recovered({**scan_orders, "at": 2})["rows"]["a"]["amount"] == 10
+    for b, rows_before in snapshots.items():
+        assert recovered({**scan_orders, "branch": b})["rows"] == rows_before
+    change = {"op": "put", "table": "orders", "key": "a", "values": {"amount": 7}}
+    tx = {"op": "transact", "id": 28, "expected": recovered({"op": "head"}), "commands": [change]}
+    recovered(tx, fail=True)
+    tx["layout"] = result["layout"]
+    sent = recovered(tx)
+    assert len(sent) == 1
+    shrink = recovered({"op": "resize", "count": 1, "id": 29})
+    assert shrink["count"] == 1 and len(recovered({"op": "head"})) == 1
+    assert recovered(tx) == sent
+    assert recovered(scan_orders)["rows"] == {"a": {"amount": 7}, "d": {"amount": 160}}
+    assert recovered({**scan_orders, "at": 15})["rows"] == snapshots[0]
+    assert recovered({**scan_orders, "branch": 25})["rows"] == snapshots[25]
+    # Replay across a pre-resize boundary after two routing changes.
+    replacement = {"op": "function", "name": "price", "source": "pub pure fn apply(n: Int) -> Int { n * 3 }"}
+    state = recovered({"op": "start_replay", "from": 5, "tip": 15, "id": 30, "replacement": replacement})
+    for key in range(31, 40):
+        if state["ready"]:
+            break
+        state = recovered({"op": "resume_replay", "branch": 30, "id": key, "limit": 1})
+    assert state["ready"]
+    assert recovered({**scan_orders, "branch": 30})["rows"] == snapshots[16]
+    resized = root / "resized.backup"
+    digest = subprocess.check_output([exe, "cluster-backup", config, "+copy", resized], text=True, timeout=30).strip()
+    subprocess.run([exe, "cluster-restore", config, "+restored", resized, digest], check=True, timeout=30)
+    assert run({**scan_orders, "at": 15}, name="restored")["rows"] == snapshots[0]
+    assert run({"op": "state"}, name="restored")[0]["layout"] != shrink["layout"]
+    assert run(tx, name="restored") == sent
+    print("Logical growth, shrink, pin translation, retries and replay across layouts passed")
+    # A pin advances no row head. It must still prevent a stale cutover.
+    run({"op": "create", "count": 1}, name="fence")
+    scope = Partitions(config, "fence")
+    bind_generation(scope)
+    pending = Resize(scope, {"count": 2, "id": 2, "hash": [0] * 32, "bases": scope.state()})
+    run({"op": "pin", "id": 1}, name="fence")
+    try:
+        pending.call({"op": "resize_finish", "tips": [None, None]})
+    except ValueError as err:
+        assert "concurrent change" in str(err)
+    else:
+        raise AssertionError("a concurrent pin was lost")
+    assert len(run({"op": "state"}, name="fence")) == 1
+    assert run({"op": "resize", "id": 2, "count": 2}, name="fence")["count"] == 2
     state = run({"op": "create", "count": 2})
     assert [s["home"]["group"] for s in state] == ["west", "east"]
     create = {"op": "create_table", "table": "accounts", "schema": {"columns": {"balance": "integer"}}}
@@ -197,7 +251,6 @@ def repartition_test(call, config):
     key = transport.key("checkpoint/0")
     manifest = transport.router.read(key)
     damaged = {**manifest, "sha256": "0" * 64}
-    from cluster import check, entry
 
     assert transport.cas([check(key, manifest)], [entry(key, damaged)])
     call(scan, cache="corrupt-image", fail=True)

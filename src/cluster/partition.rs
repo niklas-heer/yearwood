@@ -1,6 +1,7 @@
 //! Independent storage groups stage immutable payloads. One directory CAS
 //! publishes the complete set of cursors and the global retry receipt.
 use super::*;
+mod resize;
 use std::collections::BTreeMap;
 use yearwood::relational::Command as Action;
 
@@ -266,7 +267,7 @@ pub fn partition(config: &str, name: &str, cache: &Path, input: &str) -> Result<
     let mut publish = Value::Null;
     let id = if matches!(
         op,
-        "transact" | "pin" | "fork" | "start_replay" | "resume_replay"
+        "transact" | "pin" | "fork" | "start_replay" | "resume_replay" | "resize"
     ) {
         let id = q["id"].as_u64().context("missing transaction id")?;
         let hash: [u8; 32] = Sha256::digest(serde_json::to_vec(&q)?).into();
@@ -306,7 +307,21 @@ pub fn partition(config: &str, name: &str, cache: &Path, input: &str) -> Result<
         branch.ready || op == "resume_replay",
         "replay is incomplete"
     );
-    let cache = cache.join(name);
+    let mut cache = cache.join(name);
+    if let Some(layout) = bases[0].get("layout") {
+        let generation = layout.as_str().context("missing layout")?;
+        ensure!(
+            generation.len() == 32 && generation.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid layout"
+        );
+        if op == "transact" {
+            ensure!(
+                q.get("layout") == Some(layout),
+                "supply the current layout from state"
+            );
+        }
+        cache.push(generation);
+    }
     std::fs::create_dir_all(&cache)?;
     let mut plan = Plan {
         t: &mut t,
@@ -315,6 +330,10 @@ pub fn partition(config: &str, name: &str, cache: &Path, input: &str) -> Result<
         branch,
     };
     let parts = match op {
+        "resize" => {
+            ensure!(alias == 0, "resize the database from branch zero");
+            return resize::resize(&mut plan, &q, id, &publish["hash"]);
+        }
         "checkpoint" => {
             let mut images = vec![];
             for i in 0..n {

@@ -2,7 +2,7 @@
 
 Use `yearwood cluster` to share a history across clients with separate local files. Each shard has its own ordered history. One etcd group agrees on the next commit for that shard. The clients can use any healthy member. A three-member group can keep committing after one member fails.
 
-This is an experimental integration. All measured failures used real processes on a single Linux host. Before relying on it, test your network, storage capacity, certificate rotation and disaster recovery. The local `commit` command uses a different protocol and cannot elect a leader.
+This is an experimental integration. The etcd fault tests used real processes on a single Linux host. The [two-machine test](recovery-tests.md#recover-a-lost-reply-on-two-machines) covered the separate follower protocol. Before relying on it, test your network, storage capacity, certificate rotation and disaster recovery. The local `commit` command uses a different protocol and cannot elect a leader.
 
 ## Run the fault test
 

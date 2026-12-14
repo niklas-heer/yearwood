@@ -27,6 +27,17 @@ The [test](../tools/test_vm.py) creates two independent Linux guests with separa
 
 One run acknowledged 3,000 isolated writes in 59.552 seconds. A second run under concurrent load took 74.967 seconds. Both disks passed verification after restart. The second run also checked the follower every ten seconds and recovered a lost reply. A later run with paged replication completed 3,000 isolated writes in 81.140 seconds and passed both reboot checks. Serial I/O contributes to elapsed time. The guests share a physical host. Killing QEMU removes guest memory while the host storage stays powered. The test cannot establish durability through loss of controller power or a host filesystem failure.
 
+## Recover a lost reply on two machines
+
+At revision `d841c86`, a Linux writer and a macOS follower ran on separate physical machines. The follower accepted a loopback source, so a temporary proxy forwarded its replication requests over a TLS connection. The proxy pinned the test certificate. The Linux host initiated TCP because inbound connections timed out.
+
+1. Commit a synthetic buyer with `write_once`. Confirm that both machines return version 2 and the same digest.
+2. Disconnect the proxy and stop the follower. Commit a second buyer. After the writer responds to the relay, kill the writer process and drop the remote reply.
+3. Verify and restart the writer. Retry the identical request. Check that the isolated follower still reports version 2.
+4. Reconnect and restart the follower. Check both cursors, stop the follower and run `yearwood verify` on its file.
+
+The retry and the recovered follower both returned version 4 and the same 32-byte digest. Both files passed verification. The machines stayed powered. This drill covers a lost reply, process restart and replica catch-up. It provides no evidence about physical power loss or a multi-host etcd election.
+
 ## Concurrent service workload
 
 ```sh
