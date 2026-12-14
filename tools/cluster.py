@@ -91,9 +91,15 @@ class Shard:
                 {"request_put": {"key": self.tip, "value": encode(canonical(message["tip"]))}},
             ],
         }
+        if receipt := message.get("receipt"):
+            receipt_key = self.key("branches/" + str(receipt["id"]))
+            transaction["compare"].append({"key": receipt_key, "result": "EQUAL", "target": "VERSION", "version": "0"})
+            transaction["success"].append({"request_put": {"key": receipt_key, "value": encode(canonical(receipt))}})
         return self.request("txn", transaction).get("succeeded", False)
 
     def call(self, message):
+        if message["op"] == "branch_reply":
+            return self.read(self.key("branches/" + str(message["id"])))
         if message["op"] == "head":
             return self.read(self.tip)
         if message["op"] == "next":

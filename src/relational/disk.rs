@@ -22,7 +22,7 @@ mod replay;
 pub use archive::{Commit, Cursor};
 use codec::*;
 pub use impact::{DecisionChange, Impact, Totals};
-pub use replay::{Diff, Difference, Progress};
+pub use replay::{BranchReply, BranchRequest, Diff, Difference, Progress};
 
 type Change = (i64, u8, u64, i64);
 type Posting<'a> = (i64, &'a str, &'a str, &'a [u8], &'a str, i64);
@@ -450,14 +450,17 @@ impl Database {
             command: Some(receipt),
             outcome: None,
         });
+        Ok(Proposal::New(Self::seal(tx, changes)?))
+    }
+    fn seal(tx: &Snapshot, changes: Vec<Record>) -> Result<Commit> {
         let mut hash = Sha256::new().chain_update(tx.cursor()?.1);
         for r in &changes {
             hash_record(&mut hash, r, &encode(r)?)?;
         }
-        Ok(Proposal::New(Commit {
+        Ok(Commit {
             records: changes,
             digest: hash.finalize().into(),
-        }))
+        })
     }
 
     pub fn write(&mut self, branch: Version, commands: &[Command]) -> Result<Vec<Record>> {

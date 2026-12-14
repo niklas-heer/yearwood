@@ -3,12 +3,13 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
     process::{Child, ChildStdout, Command, Stdio},
 };
-use yearwood::relational::{Commit, Cursor, Database, Proposal, WriteRequest};
+use yearwood::relational::{BranchRequest, Commit, Cursor, Database, Proposal, WriteRequest};
 
 struct Transport {
     child: Child,
@@ -53,8 +54,13 @@ impl Transport {
     fn head(&mut self) -> Result<Option<Cursor>> {
         self.call(json!({"op":"head"}))
     }
-    fn publish(&mut self, base: Option<Cursor>, commit: &Commit) -> Result<bool> {
-        self.call(json!({"op":"publish","base":base,"tip":commit.cursor()?,"commit":commit}))
+    fn publish(
+        &mut self,
+        base: Option<Cursor>,
+        commit: &Commit,
+        receipt: Option<Value>,
+    ) -> Result<bool> {
+        self.call(json!({"op":"publish","base":base,"tip":commit.cursor()?,"commit":commit,"receipt":receipt}))
     }
     fn catch_up(&mut self, db: &mut Database, remote: Option<Cursor>) -> Result<Cursor> {
         let mut local = db.replica_cursor()?;
@@ -79,12 +85,67 @@ impl Transport {
         let mut base = self.head()?;
         let mut cursor = base.unwrap_or(Database::genesis_cursor());
         while let Some(commit) = db.next_commit(cursor)? {
-            ensure!(self.publish(base, &commit)?, "shard changed during seed");
+            ensure!(
+                self.publish(base, &commit, None)?,
+                "shard changed during seed"
+            );
             cursor = commit.cursor()?;
             base = Some(cursor);
         }
         Ok(cursor)
     }
+}
+
+fn branch_operation(
+    db: &mut Database,
+    transport: &mut Transport,
+    mut request: Value,
+) -> Result<Value> {
+    let identity = if request["op"] == "resume_replay" {
+        None
+    } else {
+        let id = request
+            .as_object_mut()
+            .context("missing request")?
+            .remove("id")
+            .and_then(|v| v.as_u64())
+            .context("branch creation requires an unsigned id")?;
+        let hash: [u8; 32] = Sha256::digest(serde_json::to_vec(&request)?).into();
+        Some((id, hash))
+    };
+    let operation: BranchRequest = serde_json::from_value(request)?;
+    for _ in 0..8 {
+        // Read a receipt before reading the tip. If another client creates
+        // it in between, the atomic publish will lose its comparison.
+        let prior: Option<Value> = match identity {
+            Some((id, _)) => transport.call(json!({"op":"branch_reply","id":id}))?,
+            None => None,
+        };
+        let remote = transport.head()?;
+        let local = transport.catch_up(db, remote)?;
+        if let (Some((_, hash)), Some(receipt)) = (identity, prior) {
+            ensure!(receipt["hash"] == json!(hash), "branch ID conflict");
+            let cursor = serde_json::from_value(receipt["cursor"].clone())?;
+            ensure!(
+                db.confirmed(cursor)?,
+                "branch receipt is ahead of the shard"
+            );
+            return Ok(receipt["reply"].clone());
+        }
+        let (reply, commit) = db.propose_branch(operation.clone(), local)?;
+        let Some(commit) = commit else {
+            return Ok(json!(reply));
+        };
+        let cursor = commit.cursor()?;
+        let receipt =
+            identity.map(|(id, hash)| json!({"id":id,"hash":hash,"reply":reply,"cursor":cursor}));
+        if transport.publish(remote, &commit, receipt)? {
+            db.apply_commit(commit)
+                .context("shard committed, retry to refresh this replica")?;
+            return Ok(json!(reply));
+        }
+    }
+    bail!("shard changed repeatedly, retry the same request")
 }
 
 fn execute(db: &mut Database, transport: &mut Transport, mut request: Value) -> Result<Value> {
@@ -94,6 +155,9 @@ fn execute(db: &mut Database, transport: &mut Transport, mut request: Value) -> 
         .context("expected operation")?;
     if op == "seed" {
         return Ok(json!(transport.seed(db)?));
+    }
+    if matches!(op, "fork" | "start_replay" | "resume_replay") {
+        return branch_operation(db, transport, request);
     }
     if op != "write_once" {
         ensure!(
@@ -108,6 +172,7 @@ fn execute(db: &mut Database, transport: &mut Transport, mut request: Value) -> 
                     | "at"
                     | "diff"
                     | "impact"
+                    | "cursor"
             ),
             "write through write_once"
         );
@@ -126,7 +191,7 @@ fn execute(db: &mut Database, transport: &mut Transport, mut request: Value) -> 
         match db.propose(&batch, local)? {
             Proposal::Existing(cursor) => return Ok(json!(cursor)),
             Proposal::New(commit) => {
-                if transport.publish(remote, &commit)? {
+                if transport.publish(remote, &commit, None)? {
                     let cursor = commit.cursor()?;
                     db.apply_commit(commit).context(
                         "shard committed, refresh local replica by retrying the same request",

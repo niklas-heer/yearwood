@@ -242,24 +242,60 @@ def test(work, exe, east, west):
     assert call(a, head) == call(b, head) == 3
     assert call(b, batch(winner, 1)) == cursor
     print("competing writers and idempotent retry passed", flush=True)
+    fork = {"op": "fork", "id": 44, "from": 1}
+    branch = call(a, fork)
+    assert branch == 4
+    assert "branch ID conflict" in call(b, {**fork, "from": 0}, fail=True)
+    source = {
+        "op": "write_once",
+        "branch": branch,
+        "expected": branch,
+        "id": 2,
+        "commands": [
+            {"op": "function", "name": "price", "source": "pub pure fn apply(total: Int) -> Int { total }"},
+            {"op": "map", "function": "price", "columns": [[101, 202, 303]]},
+        ],
+    }
+    tip = call(b, source)[0]
+    start = {
+        "op": "start_replay",
+        "from": branch,
+        "tip": tip,
+        "id": 45,
+        "replacement": {
+            "op": "function",
+            "name": "price",
+            "source": "pub pure fn apply(total: Int) -> Int { total - 10 }",
+        },
+    }
+    p = call(a, start)
     dead = east.leader
     east.stop(dead)
     east.ready()
-    assert call(a, batch(3, 3))[0] == 5
+    assert call(d, fork) == branch and call(b, start) == p
+    resume = {"op": "resume_replay", "branch": p["branch"]}
+    result = call(b, resume)
+    assert result["through"] == tip and call(d, resume) == result
+    impact = call(a, {"op": "impact", "checkpoint": result["version"]})
+    assert impact["totals"]["price"]["decreases"] == "30"
+    assert call(b, {"op": "head", "branch": branch}) == tip
+    print("distributed fork, replay, failover receipts and impact passed", flush=True)
+    after = result["version"] + 2
+    assert call(a, batch(3, 3))[0] == after
     assert call(d, batch(winner, 1)) == cursor
-    assert call(d, head) == 5
+    assert call(d, head) == after
     print("leader loss, replica rebuild and retry passed", flush=True)
     second = east.leader
     east.stop(second)
-    call(a, batch(4, 5), fail=True)
+    call(a, batch(4, after), fail=True)
     assert call(c, batch(8, 0), "west")[0] == 2
     print("lost quorum refused writes, independent shard accepted writes", flush=True)
     east.start(second)
     east.start(dead)
     east.ready()
-    assert call(b, head) == 5
-    assert call(b, batch(4, 5))[0] == 7
-    assert call(a, head) == 7
+    assert call(b, head) == after
+    assert call(b, batch(4, after))[0] == after + 2
+    assert call(a, head) == after + 2
     assert call(c, head, "west") == 2
     for path in (a, b, c, d):
         subprocess.run([exe, "verify", path], check=True)

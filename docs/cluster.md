@@ -59,3 +59,17 @@ The client reads the shard tip, catches up its replica and checks the requested 
 - The transport needs Python 3 and limits a commit to 768 KiB of compact JSON before base64 encoding. Large embedded commits may exceed this limit. Test seeding before switching clients.
 - The entire history occupies space in etcd as well as local replicas. Monitor the backend quota. The 100-million-request embedded measurement does not establish cluster capacity.
 - The client checks certificates and cluster identity. It assumes administrators preserve the shard keys and never roll the cluster back under active clients. Protect and back up the authoritative group. A local archive recovers a known prefix only.
+
+## Branch and replay through the coordinator
+
+Use the same shard and a dedicated replica on each client. The coordinator supports `fork`, `start_replay`, `resume_replay` and [decision comparisons](agent.md#inspect-individual-decisions). Add a unique unsigned `id` to each `fork` or `start_replay` request. The two operations share one ID space per shard, separate from batch IDs.
+
+For example, start at version 2 of a seeded pricing demo and replay the original orders through version 50.
+
+```sh
+yearwood cluster config.json east east.db '{"op":"start_replay","id":9,"from":2,"tip":50,"replacement":{"op":"function","name":"price","source":"pub pure fn apply(total: Int, units: Int) -> Int { if units >= 3 { total - total / 10 } else { total } }"}}'
+```
+
+Use the returned branch in a request such as `{"op":"resume_replay","branch":207,"limit":40}`. Each successful call advances one page or returns the completed checkpoint. Continue until `through` equals `tip`. Pass the final checkpoint version to `impact`. The original branch stays writable throughout.
+
+The client plans the changes against a synchronized replica. A single conditional etcd transaction publishes the commit, new cursor and branch creation receipt together. Retrying creation after losing a reply returns the same branch even on another client. Reusing an ID with different input fails. Keep the etcd keys when recovering the cluster. A database export contains the branches and checkpoints but omits the coordinator's branch creation receipts.
