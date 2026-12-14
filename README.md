@@ -8,10 +8,16 @@ Imagine a ticket shop that accidentally lets one buyer take every seat. When you
 
 The [relational workload](docs/relational.md) links shows, buyers and bookings. The three-seat demo below still uses its original format. Both formats are experimental. Use disposable data only.
 
+## Install 0.1.0
+
+Download the Linux x86-64 archive and `SHA256SUMS` from [GitHub Releases](https://github.com/niklas-heer/yearwood/releases). On Linux, run `sha256sum --check --ignore-missing SHA256SUMS` in the download directory and check that the archive reports `OK`. Extract it and run `./yearwood --version` from the extracted directory.
+
+To build from source, install Rust with rustup, a C compiler and CMake. The checkout pins the Rust toolchain. Run `cargo build --locked --release`. A source build places the binary in `target/release/yearwood`. Only the S3 and cluster integrations require Python.
+
 ## Try a pricing replay
 
 ```sh
-cargo run --locked --release -- pricing shop.db refunds.html
+./yearwood pricing shop.db refunds.html
 ```
 
 Open `refunds.html` in a browser. Pick a discount to see exactly which orders would change. Then [give an agent a writable fork](docs/agent.md) to test its own edits. The report uses local data and works offline.
@@ -27,7 +33,7 @@ Open `refunds.html` in a browser. Pick a discount to see exactly which orders wo
 - [Export and restore a history](docs/relational.md#archive-and-verify-a-history) or [test a local S3 backup](docs/s3.md).
 - [Reproduce the 100-million-request run](docs/scaling.md#relational-workload) under a 256 MB memory limit.
 
-Use trusted local processes and synthetic data. Each file has one writer. Local replicas can lag. Cluster mode uses mutual TLS and etcd elections.
+Use synthetic data while evaluating this release. Each file has one writer. Local replicas can lag. The loopback service defaults to plaintext. [Enable mutual TLS](docs/service.md#authenticate-connections) on shared machines. Cluster mode requires mutual TLS and uses etcd elections.
 
 See the [design decisions](decisions/) for the reasoning behind the project.
 

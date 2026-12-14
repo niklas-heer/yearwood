@@ -6,7 +6,7 @@
 
 The [relational example](../examples/relational.rs) creates 256 buyers and one 512-seat show per 10,000 requests. Each show gets one batch of 10,000 single-seat requests in buyer order. Each buyer gets two seats. The remaining requests receive a full-show decline. The long run therefore has 5.12 million sales and 94.88 million declines.
 
-On Linux use the same systemd and cgroup setup as above. Allow at least 12 GB free for this experiment alone. Run `sample` once before `depth`. It appends 1,000 nested forks, each with a write, and leaves branch zero unchanged.
+On Linux use systemd with a user manager, cgroup v2, util-linux and Python 3. Allow at least 12 GB free for this experiment alone. Run `sample` once before `depth`. It appends 1,000 nested forks, each with a write, and leaves branch zero unchanged.
 
 ```bash
 set -euo pipefail
@@ -38,6 +38,16 @@ The cold probe starts at entry to Rust main. It opens the database, checks the h
 
 The fork probe checks for a single fork record. It reports changes in file size, which can undercount writes when redb reuses pages. The depth probe takes 21 samples per level on the same connection. The shuffled run permutes unsigned request IDs by multiplying by an odd number. It sells every seat, reopens and retries each batch in reverse order.
 
+### redb measurements for 0.1.0
+
+One Linux host wrote 100 million synthetic booking requests in 531.62 seconds with swap disabled. The resulting file measured 10,737,778,688 bytes. The process peaked at 50,140 KiB RSS. The cgroup reached the 256,000,000-byte limit including cached pages. No process ran out of memory. Scanning every request and checking the recorded answer took 43.86 seconds.
+
+Across 20 cold probes, the median first historical join took 25.964 ms and the slowest took 60.420 ms. A random receipt lookup took 235 microseconds at the median and 1.49 ms at the 99th percentile. Retrying the first request took 7.13 ms.
+
+The fork wrote one record in 5.26 ms. Its first buyer took 10.64 ms. Neither operation extended the file. The median warm join across 1,000 nested forks took 3.19 ms in a separate run. A subsequent full integrity check on the large history took about 100 seconds under the same memory cap.
+
+These measurements used the storage replacement during development of 0.1.0. Other processes shared the machine. The shuffled workload sold 100,000 seats in 1.13 seconds and checked all retries in 187 ms. This workload measures batched transactions on one host. It cannot predict individual durable writes or cluster throughput.
+
 ### Earlier SQLite measurements on one Linux host
 
 On 2026-12-14 the first relational implementation processed and verified all 100 million requests under a 256,000,000-byte cgroup limit with swap disabled. Bulk writes took 406.6 seconds in 10,000 booking commits plus two setup commits. The file used 8,064,294,912 bytes. Peak process residency was 52,720 KiB. The cgroup reached its limit including cached pages with zero out-of-memory kills. Verification took 35 seconds.
@@ -61,18 +71,18 @@ python3 tools/read_scale.py target/release/yearwood "$work/shuffled"
 
 The test starts a writer and two followers on separate files. It waits for both readers to reach version 110,010 and verifies their indexes after shutdown. After a warmup, eight client processes check 16,000 historical joins per trial over persistent TCP connections. Each result must match the show, buyer, inventory and seat ownership at that version.
 
-On the same host, four trials in order gave the following results. Other processes shared the machine. These short runs measure local read throughput with warm caches. They give no estimate of distributed write throughput or lag during sustained writes.
+On redb, the four trials gave the following results. Other processes shared the machine. These short runs measure local read throughput with warm caches. They give no estimate of distributed write throughput or lag during sustained writes.
 
 | Reader processes | Joins per second | Median round trip | 99th percentile |
 | --- | ---: | ---: | ---: |
-| 1 | 26,608 | 281 µs | 450 µs |
-| 2 | 46,655 | 159 µs | 257 µs |
-| 2 | 47,419 | 158 µs | 257 µs |
-| 1 | 23,227 | 307 µs | 699 µs |
+| 1 | 61,132 | 121 µs | 195 µs |
+| 2 | 90,138 | 77 µs | 186 µs |
+| 2 | 93,965 | 76 µs | 168 µs |
+| 1 | 60,773 | 122 µs | 208 µs |
 
 ### Verify and restore the large history
 
-Allow about 30 GB free in total for the source, archive, restored file and temporary files. After the relational run above, use the same shell and the release CLI.
+Allow at least 40 GB free in total for the source, archive, restored file and temporary files. After the relational run above, use the same shell and the release CLI.
 
 ```bash
 run_capped() {
@@ -92,4 +102,4 @@ done
 
 These version numbers assume 100 million requests followed by the nested fork probe. The source and restored root both ended at version 100,010,256. Show 9,999 sold 512 seats and buyer 255 owned two. The deepest branch returned the first receipt at version 10,257.
 
-The measured source included two runs of the fork probe. Export took 75.8 seconds and wrote 5,701,459,779 bytes. Restore took 405.8 seconds including index verification. Both ran under the same memory limit as the bulk workload. The restore used the original branch-head check. The current verifier avoids sorting the history and passed a separate full check on the source. These timings cover local files. The [S3 tests](s3.md) used smaller histories.
+The earlier SQLite source included two runs of the fork probe. Export took 75.8 seconds and wrote 5,701,459,779 bytes. Restore took 405.8 seconds including index verification. Both ran under the same memory limit as the bulk workload. The restore used the original branch-head check. The current verifier avoids sorting the history and passed a separate full check on the source. These timings cover local files. The [S3 tests](s3.md) used smaller histories.

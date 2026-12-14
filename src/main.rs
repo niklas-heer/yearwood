@@ -146,6 +146,10 @@ fn dispatch(db: &mut yearwood::relational::Database, input: &str) -> Result<serd
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args == ["--version"] || args == ["-V"] {
+        println!("yearwood {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     const USAGE: &str =
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "disk")]
@@ -155,7 +159,10 @@ fn main() -> Result<()> {
     #[cfg(not(feature = "disk"))]
     let usage = USAGE;
     if args.is_empty() || args == ["--help"] || args == ["-h"] {
-        println!("Yearwood · The database you won't outgrow.\n{usage}");
+        println!(
+            "Yearwood {} · The database you won't outgrow.\n\n{usage}",
+            env!("CARGO_PKG_VERSION")
+        );
         return Ok(());
     }
     match args.as_slice() {
