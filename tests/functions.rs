@@ -278,3 +278,60 @@ fn streamed_decisions_match_every_sample_and_final_totals() -> Result<()> {
     assert_eq!(lines, expected);
     Ok(())
 }
+
+#[cfg(feature = "disk")]
+#[test]
+fn remote_inputs_survive_replay_with_an_idle_partition() -> Result<()> {
+    use yearwood::relational::{BranchReply, BranchRequest, Database};
+    let temp = tempfile::tempdir()?;
+    let mut dbs = vec![];
+    for i in 0..3 {
+        let path = temp.path().join(i.to_string());
+        Database::create_replica(&path)?;
+        dbs.push(Database::open(&path)?);
+    }
+    let mut actions = setup();
+    actions.push(charge());
+    let commits = Database::propose_partitions(&dbs, &[0; 3], &[0; 3], 1, actions)?;
+    let mut branches = vec![];
+    for (db, commit) in dbs.iter_mut().zip(commits) {
+        db.apply_commit(commit.unwrap())?;
+        let (reply, start) = db.propose_branch(
+            BranchRequest::StartReplay {
+                from: 0,
+                tip: db.head(0)?,
+                replacement: function("price * quantity - 20"),
+            },
+            db.replica_cursor()?,
+        )?;
+        let BranchReply::Replay(p) = reply else {
+            panic!("expected replay")
+        };
+        branches.push(p.branch);
+        db.apply_commit(start.unwrap())?;
+        // A single replica lacks the remote input, even if it has no rows.
+        assert!(
+            db.propose_branch(
+                BranchRequest::ResumeReplay {
+                    branch: p.branch,
+                    limit: None
+                },
+                db.replica_cursor()?
+            )
+            .is_err()
+        );
+    }
+    let pages = Database::propose_partition_replay(&dbs, &branches, 2, 1)?;
+    for (db, (p, commit)) in dbs.iter_mut().zip(pages) {
+        assert_eq!(p.through, p.tip);
+        db.apply_commit(commit.unwrap())?;
+        db.verify()?;
+    }
+    let owner = Database::partition_for("a", 3)?;
+    for (branch, price) in [(0, 240), (branches[owner], 220)] {
+        let db = &dbs[owner];
+        let row = db.get(db.head(branch)?, "orders", "a")?.unwrap();
+        assert_eq!(row.values().unwrap()["paid"], Value::Integer(price));
+    }
+    Ok(())
+}

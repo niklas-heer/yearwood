@@ -1,5 +1,6 @@
 //! Replay an immutable source prefix in independently durable pages.
 use super::*;
+mod partitions;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -132,7 +133,7 @@ impl Database {
                 (BranchReply::Replay(p), r)
             }
             BranchRequest::ResumeReplay { branch, limit } => {
-                let (p, r) = Self::plan_resume(&s, branch, limit.unwrap_or(256))?;
+                let (p, r) = Self::plan_resume(&s, branch, limit.unwrap_or(256), false)?;
                 (BranchReply::Replay(p), r)
             }
         };
@@ -182,7 +183,7 @@ impl Database {
     pub fn resume_replay(&mut self, branch: i64, limit: usize) -> Result<Progress> {
         self.transaction(|s, tx| {
             ensure!(!s.replica, "read-only replica");
-            let (progress, records) = Self::plan_resume(s, branch, limit)?;
+            let (progress, records) = Self::plan_resume(s, branch, limit, false)?;
             if records.is_empty() {
                 return Ok(Mutation::Unchanged(progress));
             }
@@ -191,7 +192,12 @@ impl Database {
         })
     }
 
-    fn plan_resume(s: &Snapshot, branch: i64, limit: usize) -> Result<(Progress, Vec<Record>)> {
+    fn plan_resume(
+        s: &Snapshot,
+        branch: i64,
+        limit: usize,
+        coordinated: bool,
+    ) -> Result<(Progress, Vec<Record>)> {
         ensure!((1..=MAX_BATCH).contains(&limit), "invalid replay page size");
         let head = s.head(branch)?;
         let Some(Command::Checkpoint {
@@ -235,6 +241,7 @@ impl Database {
                 .context("missing commit")??;
             tip.min(v.value())
         };
+        let start = through;
         let mut commands = Vec::new();
         let mut maps = 0;
         let mut boundary = (through, 0);
@@ -264,6 +271,32 @@ impl Database {
             let Some(r) = visible_record(&visible, through, data.value())? else {
                 continue;
             };
+            if matches!(r.command, Some(Command::Exchange { .. })) {
+                ensure!(
+                    coordinated,
+                    "cross-partition replay requires all partitions"
+                );
+                // Stop *before* this transaction. Other partitions may
+                // still be working through earlier local transactions.
+                through -= 1;
+                ensure!(
+                    s.commits.get(through)?.is_some(),
+                    "invalid exchange boundary"
+                );
+                if through == start {
+                    return Ok((
+                        Progress {
+                            branch,
+                            version: head,
+                            through,
+                            tip,
+                        },
+                        vec![],
+                    ));
+                }
+                end = through;
+                break;
+            }
             if let Some(cmd) = r
                 .command
                 .filter(|c| c.included_in_replay(&replace))

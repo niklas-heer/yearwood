@@ -45,8 +45,25 @@ yearwood partition config.json demo cache '{"op":"scan","branch":4,"table":"acco
 
 For writes on the fork, set `branch` to 4 and `expected` to the array from `head`. Branch zero remains the default. Use `head` for current versions. The tips in `state` track all branches together.
 
-Install a [Morrow function](functions.md) in a transaction. The client sends its definition to every partition. A call or condition can read cells from several tables on the same partition. Equal primary keys always share a partition. Yearwood rejects a cross-partition function input before publishing writes. A transaction can contain local calls on multiple partitions. A failed condition aborts the whole transaction.
+## Use a result from another partition
+
+Install a [Morrow function](functions.md) in a transaction. The client sends its definition to every partition. A call or condition can read cells from any partition, including rows changed earlier in the transaction. A missing input, trap or failed condition cancels every write in the transaction.
+
+Continue the example on branch 4. Set `d` to twice the balance of `a`, then use that new balance to update `a`. The two balances should be 160 and 80. Branch zero still holds 40 and 60.
+
+```sh
+yearwood partition config.json demo cache '{"op":"transact","branch":4,"id":5,"expected":[6,6],"commands":[
+  {"op":"function","name":"double","source":"pub pure fn apply(n: Int) -> Int { n * 2 }"},
+  {"op":"call","call":{"function":"double","args":[{"table":"accounts","key":"a","column":"balance"}],"target":{"table":"accounts","key":"d","column":"balance"}}},
+  {"op":"call","call":{"function":"double","args":[{"table":"accounts","key":"d","column":"balance"}],"target":{"table":"accounts","key":"a","column":"balance"}}}
+]}'
+yearwood partition config.json demo cache '{"op":"scan","branch":4,"table":"accounts"}'
+```
+
+Upgrade all clients before the first remote read. Yearwood saves the cell references and the resulting rows. A transaction with a remote read also records its command order on every partition. This advances every head and limits the transaction to 9,999 commands. The 768 KiB per-partition limit still applies. The planner divides up to 64 MiB of page cache among open partitions. The cache budget excludes VM memory and pending writes.
+
+## Replay a different function
 
 Pin the source before and after the commands you want to recompute. Pass the two pin IDs to `start_replay` as `from` and `tip` along with an unused `id` and a replacement function. That ID names the replay branch. Use `{"op":"resume_replay","branch":8,"id":9,"limit":100}` with your branch number. Each new page needs a fresh ID. Retry a lost response with its original ID, even if another client has advanced further.
 
-The coordinator publishes each page and its receipt together. Reads and ordinary writes on the new branch stay blocked until every partition is ready. This prevents a reader seeing half a recalculation. The [test](../tools/test_partitions.py) runs two successive multiplications on two keys. It changes the factor from two to three and resumes with a fresh cache. Both amounts change from 40 to 90 on the fork.
+When a partition reaches a remote read, it waits for the others to finish earlier transactions. The next page recomputes the whole transaction in its original order, even if it exceeds the requested page size. The coordinator publishes each page and its receipt together. Reads and ordinary writes on the new branch stay blocked until every partition is ready. This prevents a reader seeing half a recalculation. The [test](../tools/test_partitions.py) runs two successive multiplications on two keys. It changes the factor from two to three and resumes with a fresh cache. Both amounts change from 40 to 90 on the fork.

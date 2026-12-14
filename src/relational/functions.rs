@@ -67,7 +67,7 @@ impl Function {
 }
 
 impl Batch<'_> {
-    fn read_input(&mut self, cell: &Cell) -> Result<Row> {
+    pub(super) fn read_input(&mut self, cell: &Cell) -> Result<Row> {
         let row = match self
             .tables
             .live
@@ -136,15 +136,15 @@ impl Batch<'_> {
         )
     }
 
-    fn arguments(&mut self, inputs: &[Argument]) -> Result<Vec<HostValue>> {
+    pub(super) fn arguments(
+        inputs: &[Argument],
+        mut read: impl FnMut(&Cell) -> Result<Row>,
+    ) -> Result<Vec<HostValue>> {
         ensure!(inputs.len() <= 32, "too many function inputs");
         let mut args = Vec::new();
         for arg in inputs {
             let value = match arg {
-                Argument::Cell(c) => self
-                    .read_input(c)?
-                    .remove(&c.column)
-                    .context("unknown input column")?,
+                Argument::Cell(c) => read(c)?.remove(&c.column).context("unknown input column")?,
                 Argument::Literal(v) => v.clone(),
             };
             args.push(match value {
@@ -156,7 +156,15 @@ impl Batch<'_> {
         Ok(args)
     }
     pub(super) fn require(&mut self, name: &str, inputs: &[Argument]) -> Result<Record> {
-        let args = self.arguments(inputs)?;
+        let args = Self::arguments(inputs, |c| self.read_input(c))?;
+        self.check_condition(name, inputs, args)
+    }
+    pub(super) fn check_condition(
+        &mut self,
+        name: &str,
+        inputs: &[Argument],
+        args: Vec<HostValue>,
+    ) -> Result<Record> {
         let f = self.load_function(name)?;
         ensure!(
             f.run(&args)? == Value::Boolean(true),
@@ -174,7 +182,14 @@ impl Batch<'_> {
         self.append(Some(cmd), None)
     }
     pub(super) fn call(&mut self, call: &Invocation) -> Result<Record> {
-        let args = self.arguments(&call.args)?;
+        let args = Self::arguments(&call.args, |c| self.read_input(c))?;
+        self.apply_function(call, args)
+    }
+    pub(super) fn apply_function(
+        &mut self,
+        call: &Invocation,
+        args: Vec<HostValue>,
+    ) -> Result<Record> {
         let mut values = self.read_input(&call.target)?;
         let function = self.load_function(&call.function)?;
         values.insert(call.target.column.clone(), function.run(&args)?);

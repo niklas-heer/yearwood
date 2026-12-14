@@ -29,6 +29,12 @@ const MAX_MAPS: usize = 64;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    /// First fact of a transaction with remote cell reads. Each entry
+    /// identifies the destination of the next command in source order.
+    Exchange {
+        id: u64,
+        order: Vec<u8>,
+    },
     Checkpoint {
         through: Version,
         tip: Version,
@@ -166,7 +172,8 @@ impl Record {
                 }
             }
             Some(
-                Command::Checkpoint { .. }
+                Command::Exchange { .. }
+                | Command::Checkpoint { .. }
                 | Command::Function { .. }
                 | Command::Call { .. }
                 | Command::Require { .. }
@@ -334,7 +341,8 @@ impl<'a> Batch<'a> {
     fn apply(&mut self, cmd: &Command) -> Result<Record> {
         let mut outcome = None;
         match cmd {
-            Command::Checkpoint { .. }
+            Command::Exchange { .. }
+            | Command::Checkpoint { .. }
             | Command::WriteReceipt { .. }
             | Command::Checked { .. }
             | Command::Applied { .. }

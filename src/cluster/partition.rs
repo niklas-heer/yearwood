@@ -4,16 +4,24 @@ use super::*;
 use std::collections::BTreeMap;
 use yearwood::relational::Command as Action;
 
-fn route(key: &str, n: usize) -> usize {
-    let hash = Sha256::digest(key.as_bytes());
-    (u64::from_be_bytes(hash[..8].try_into().unwrap()) % n as u64) as usize
-}
-fn catch_up(t: &mut Transport, cache: &Path, part: usize, base: &Value) -> Result<Database> {
+fn catch_up(
+    t: &mut Transport,
+    cache: &Path,
+    part: usize,
+    base: &Value,
+    count: usize,
+) -> Result<Database> {
     let file = cache.join(format!("{part}.db"));
     if !file.try_exists()? {
         Database::create_replica(&file)?;
     }
-    let mut db = Database::open(&file)?;
+    let mut db = Database::open_with(
+        &file,
+        DatabaseOptions {
+            cache_bytes: (64 * 1024 * 1024 / count).min(DatabaseOptions::default().cache_bytes),
+            ..DatabaseOptions::default()
+        },
+    )?;
     let target = serde_json::from_value::<Option<Cursor>>(base["tip"].clone())?
         .unwrap_or(Database::genesis_cursor());
     let mut cursor = db.replica_cursor()?;
@@ -33,7 +41,7 @@ fn catch_up(t: &mut Transport, cache: &Path, part: usize, base: &Value) -> Resul
 }
 
 use serde::{Deserialize, Serialize};
-use yearwood::relational::{Argument, BranchReply, Version};
+use yearwood::relational::{BranchReply, DatabaseOptions, Version};
 
 #[derive(Deserialize, Serialize)]
 struct Branch {
@@ -52,7 +60,13 @@ struct Plan<'a> {
 
 impl Plan<'_> {
     fn db(&mut self, part: usize) -> Result<Database> {
-        catch_up(self.t, self.cache, part, &self.bases[part])
+        catch_up(
+            self.t,
+            self.cache,
+            part,
+            &self.bases[part],
+            self.bases.len(),
+        )
     }
     fn heads(&mut self) -> Result<Vec<Cursor>> {
         (0..self.bases.len())
@@ -102,7 +116,7 @@ impl Plan<'_> {
                     Some(Action::Applied { call, values, .. }) => (call.target.key, values),
                     _ => bail!("expected a partitioned row"),
                 };
-                ensure!(route(&key, n) == i, "misplaced row");
+                ensure!(Database::partition_for(&key, n)? == i, "misplaced row");
                 rows.insert(key, values);
                 if rows.len() > limit {
                     more = true;
@@ -118,37 +132,27 @@ impl Plan<'_> {
         Ok(json!({"rows":rows,"next":next,"snapshot":snapshot}))
     }
 
+    fn replicas(&mut self) -> Result<Vec<Database>> {
+        (0..self.bases.len()).map(|i| self.db(i)).collect()
+    }
+
     fn transact(&mut self, q: &Value, id: u64) -> Result<Vec<Value>> {
-        let n = self.bases.len();
         let expected: Vec<Version> = serde_json::from_value(q["expected"].clone())?;
-        ensure!(
-            expected.len() == n,
-            "supply one expected version per partition"
-        );
-        let actions: Vec<Action> = serde_json::from_value(q["commands"].clone())?;
-        let commands = distribute(actions, n)?;
+        let actions = serde_json::from_value(q["commands"].clone())?;
+        let commits = Database::propose_partitions(
+            &self.replicas()?,
+            &self.branch.local,
+            &expected,
+            id,
+            actions,
+        )?;
         let mut parts = vec![];
-        for (i, commands) in commands.into_iter().enumerate() {
-            let db = self.db(i)?;
-            if commands.is_empty() {
-                ensure!(
-                    db.head(self.branch.local[i])? == expected[i],
-                    "expected head differs on partition {i}"
+        for (i, commit) in commits.into_iter().enumerate() {
+            if let Some(commit) = commit {
+                parts.push(
+                    json!({"part":i,"base":self.bases[i],"tip":commit.cursor()?,"commit":commit}),
                 );
-                continue;
             }
-            let batch = WriteRequest {
-                branch: self.branch.local[i],
-                expected: expected[i],
-                id,
-                commands,
-            };
-            let Proposal::New(commit) = db.propose(&batch, db.replica_cursor()?)? else {
-                bail!("missing directory receipt")
-            };
-            parts.push(
-                json!({"part":i,"base":self.bases[i],"tip":commit.cursor()?,"commit":commit}),
-            );
         }
         Ok(parts)
     }
@@ -184,16 +188,19 @@ impl Plan<'_> {
         };
         let mut parts = vec![];
         let mut progress = vec![];
-        for i in 0..self.bases.len() {
-            let db = self.db(i)?;
-            let request = if resume {
-                BranchRequest::ResumeReplay {
-                    branch: self.branch.local[i],
-                    limit: serde_json::from_value(q["limit"].clone())?,
-                }
-            } else {
+        let proposals = if resume {
+            let limit = serde_json::from_value::<Option<usize>>(q["limit"].clone())?.unwrap_or(256);
+            publish["guard"] = json!(self.bases);
+            Database::propose_partition_replay(&self.replicas()?, &self.branch.local, id, limit)?
+                .into_iter()
+                .map(|(p, commit)| (BranchReply::Replay(p), commit))
+                .collect::<Vec<_>>()
+        } else {
+            let mut proposals = Vec::new();
+            for i in 0..self.bases.len() {
+                let db = self.db(i)?;
                 check_pin(&db, from[i])?;
-                if replay {
+                let request = if replay {
                     check_pin(&db, tip[i])?;
                     BranchRequest::StartReplay {
                         from: from[i].0,
@@ -202,9 +209,12 @@ impl Plan<'_> {
                     }
                 } else {
                     BranchRequest::Fork { from: from[i].0 }
-                }
-            };
-            let (reply, commit) = db.propose_branch(request, db.replica_cursor()?)?;
+                };
+                proposals.push(db.propose_branch(request, db.replica_cursor()?)?);
+            }
+            proposals
+        };
+        for (i, (reply, commit)) in proposals.into_iter().enumerate() {
             let local = match &reply {
                 BranchReply::Fork(branch) => *branch,
                 BranchReply::Replay(p) => {
@@ -244,46 +254,6 @@ fn check_pin(db: &Database, cursor: Cursor) -> Result<()> {
         "snapshot is ahead of the partition"
     );
     Ok(())
-}
-
-fn distribute(actions: Vec<Action>, n: usize) -> Result<Vec<Vec<Action>>> {
-    ensure!(!actions.is_empty(), "empty transaction");
-    let mut commands = vec![vec![]; n];
-    for cmd in actions {
-        let destination = match &cmd {
-            Action::CreateTable { .. } | Action::AlterTable { .. } | Action::Function { .. } => {
-                None
-            }
-            Action::Put { key, .. } | Action::Delete { key, .. } => Some(route(key, n)),
-            Action::Call { call } => {
-                Some(local_args(&call.args, Some(route(&call.target.key, n)), n)?)
-            }
-            Action::Require { args, .. } => Some(local_args(args, None, n)?),
-            _ => bail!("expected a table mutation, function, call or require"),
-        };
-        if let Some(i) = destination {
-            commands[i].push(cmd);
-        } else {
-            for part in &mut commands {
-                part.push(cmd.clone());
-            }
-        }
-    }
-    Ok(commands)
-}
-
-// Cells with the same primary key live together across tables.
-fn local_args(args: &[Argument], mut part: Option<usize>, n: usize) -> Result<usize> {
-    for arg in args {
-        if let Argument::Cell(cell) = arg {
-            let i = route(&cell.key, n);
-            ensure!(
-                *part.get_or_insert(i) == i,
-                "function inputs must share one partition"
-            );
-        }
-    }
-    Ok(part.unwrap_or(0))
 }
 
 pub fn partition(config: &str, name: &str, cache: &Path, input: &str) -> Result<Value> {
@@ -347,7 +317,7 @@ pub fn partition(config: &str, name: &str, cache: &Path, input: &str) -> Result<
     let parts = match op {
         "get" => {
             let key = q["key"].as_str().context("missing key")?;
-            let i = route(key, n);
+            let i = Database::partition_for(key, n)?;
             let db = plan.db(i)?;
             let branch = plan.branch.local[i];
             let version = match q.get("at") {

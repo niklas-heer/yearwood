@@ -53,6 +53,13 @@ def exercise(root, exe, east, west):
     assert recovered({"op": "pin", "id": 2}) == run({"op": "pin", "id": 2}, name="trial")
     assert recovered({"op": "fork", "id": 6, "from": 2})["branch"] == 6
     assert recovered({"op": "fork", "id": 12, "from": 5})["branch"] == 12
+    # Finish a second replay from the archived checkpoint. Its source is
+    # itself a replay, so the remote references must have survived twice.
+    assert recovered({"op": "resume_replay", "id": 26, "branch": 25})["ready"]
+    assert recovered({"op": "scan", "table": "orders", "branch": 25})["rows"] == {
+        "a": {"amount": 2560},
+        "d": {"amount": 640},
+    }
     print("Partitioned backup, pinned history, branch receipts and new writes passed")
     state = run({"op": "create", "count": 2})
     assert [s["home"]["group"] for s in state] == ["west", "east"]
@@ -142,7 +149,6 @@ def replay_test(call):
     base = call(pin)
     head = {"op": "head"}
     scan = {"op": "scan", "table": "orders"}
-    call({"op": "transact", "id": 3, "expected": call(head), "commands": [change("a", "d")]}, fail=True)
     for i in [3, 4]:
         call({"op": "transact", "id": i, "expected": call(head), "commands": [change("a", "a"), change("d", "d")]})
     assert call(pin) == base
@@ -177,6 +183,34 @@ def replay_test(call):
     assert call({**scan, "branch": 8}, cache="cold")["rows"] == {"a": {"amount": 90}, "d": {"amount": 90}}
     assert call(scan) == original
     print("Partitioned fork, replay, retries, pinned scans and isolation passed")
+
+    # Uneven source histories force one partition to wait at the exchange.
+    call({"op": "transact", "id": 13, "expected": call(head), "commands": [change("a", "a")]})
+    expected = call(head)
+    greater = {"op": "function", "name": "greater", "source": "pub pure fn apply(a: Int, b: Int) -> Bool { a > b }"}
+    check = {"op": "require", "function": "greater", "args": [cell("a"), cell("d")]}
+    updates = [greater, function(2), change("d", "a"), change("a", "d")]
+    tx = {"op": "transact", "id": 14, "expected": expected, "commands": [*updates, check]}
+    call({**tx, "commands": [*updates, {**check, "args": list(reversed(check["args"]))}]}, fail=True)
+    call({**tx, "commands": [{"op": "delete", "table": "orders", "key": "a"}, change("d", "a")]}, fail=True)
+    assert call(head) == expected
+    assert call(tx) == call(tx, cache="other")
+    call({**tx, "commands": updates}, fail=True)
+    assert call(scan)["rows"] == {"a": {"amount": 320}, "d": {"amount": 160}}
+    assert call({"op": "get", "table": "orders", "key": "a"})["command"]["call"]["args"] == [cell("d")]
+    call({"op": "pin", "id": 15})
+    assert not call({**start, "from": 5, "tip": 15, "id": 16})["ready"]
+    advance = {"op": "resume_replay", "branch": 16, "id": 17}
+    assert not call(advance)["ready"]
+    call({**scan, "branch": 16}, fail=True)
+    done = {**advance, "id": 18, "limit": 1}
+    reply = call(done, cache="restart")
+    assert reply["ready"] and call(done) == reply
+    assert call({**scan, "branch": 16})["rows"] == {"a": {"amount": 1080}, "d": {"amount": 360}}
+    call({"op": "pin", "id": 24, "branch": 16})
+    assert not call({**start, "from": 5, "tip": 24, "id": 25, "replacement": function(4)})["ready"]
+    assert not call({**advance, "branch": 25, "id": 23})["ready"]
+    print("Remote reads, atomic conditions, ordered calls and synchronized replay passed")
 
 
 def main():
