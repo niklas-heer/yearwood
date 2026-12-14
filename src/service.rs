@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::{
     any::Any,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream, ToSocketAddrs},
+    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     sync::{
@@ -18,9 +18,9 @@ use std::{
         mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use yearwood::relational::Database;
+use yearwood::relational::{Commit, Cursor, Database, WriteRequest};
 
 /// Longest accepted request line in bytes, excluding the newline.
 const MAX_MESSAGE: usize = 64 * 1024;
@@ -217,7 +217,7 @@ impl Drop for Slot {
 
 /// Run the normal read service while a second connection follows a source.
 /// Each reconnect resumes from the local committed digest.
-pub fn follow(path: &Path, address: &str, source: std::net::SocketAddr) -> Result<()> {
+pub fn follow(path: &Path, address: &str, source: SocketAddr) -> Result<()> {
     ensure!(source.ip().is_loopback(), "source must be on loopback");
     Database::open(path)?.replica_cursor()?;
     let local = path.to_owned();
@@ -239,40 +239,94 @@ pub fn follow(path: &Path, address: &str, source: std::net::SocketAddr) -> Resul
         Ok(())
     })
 }
-fn follow_connection(path: &Path, source: std::net::SocketAddr) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum Response {
-        Error {
-            error: String,
-        },
-        Success {
-            ok: Option<yearwood::relational::Commit>,
-        },
+
+struct Peer(BufReader<TcpStream>);
+
+impl Peer {
+    fn connect(address: SocketAddr, timeout: Duration) -> Result<Self> {
+        let stream = TcpStream::connect_timeout(&address, timeout.min(Duration::from_secs(3)))?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        Ok(Self(BufReader::new(stream)))
     }
-    let mut replica = Database::open(path)?;
-    let mut stream = TcpStream::connect_timeout(&source, Duration::from_secs(3))?;
-    stream.set_read_timeout(Some(IDLE))?;
-    stream.set_write_timeout(Some(IDLE))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut bytes = Vec::new();
-    loop {
-        send(
-            &mut stream,
-            &json!({"op":"changes","after":replica.replica_cursor()?}),
-        )?;
-        bytes.clear();
-        (&mut reader)
-            .take(8 * 1024 * 1024)
-            .read_until(b'\n', &mut bytes)?;
+
+    fn call<T: serde::de::DeserializeOwned>(&mut self, request: &Value, limit: u64) -> Result<T> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Reply<T> {
+            Ok(T),
+            Error(String),
+        }
+        send(self.0.get_mut(), request)?;
+        let mut bytes = Vec::new();
+        (&mut self.0).take(limit).read_until(b'\n', &mut bytes)?;
         ensure!(
             bytes.last() == Some(&b'\n'),
-            "source closed or reply too large"
+            "peer closed or reply too large"
         );
-        match serde_json::from_slice::<Response>(&bytes)? {
-            Response::Error { error } => anyhow::bail!("{error}"),
-            Response::Success { ok: None } => thread::sleep(Duration::from_millis(250)),
-            Response::Success { ok: Some(commit) } => replica.apply_commit(commit)?,
+        match serde_json::from_slice(&bytes)? {
+            Reply::Ok(value) => Ok(value),
+            Reply::Error(message) => anyhow::bail!("{message}"),
         }
+    }
+}
+
+fn follow_connection(path: &Path, source: SocketAddr) -> Result<()> {
+    let mut replica = Database::open(path)?;
+    let mut peer = Peer::connect(source, IDLE)?;
+    loop {
+        let request = json!({"op":"changes","after":replica.replica_cursor()?});
+        match peer.call::<Option<Commit>>(&request, 8 * 1024 * 1024)? {
+            None => thread::sleep(Duration::from_millis(250)),
+            Some(commit) => replica.apply_commit(commit)?,
+        }
+    }
+}
+
+/// Coordinate from the client. The writer must stay free to serve the
+/// very changes that the readers need to confirm.
+pub fn commit([writer, a, b]: [SocketAddr; 3], request: WriteRequest) -> Result<Value> {
+    ensure!(
+        [writer, a, b]
+            .iter()
+            .all(|p| p.ip().is_loopback() && p.port() != 0),
+        "expected loopback addresses with nonzero ports"
+    );
+    ensure!(
+        writer != a && writer != b && a != b,
+        "expected three distinct addresses"
+    );
+    let mut body = serde_json::to_value(request)?;
+    body["op"] = json!("write_once");
+    ensure!(
+        serde_json::to_vec(&body)?.len() <= MAX_MESSAGE,
+        "request exceeds service limit"
+    );
+    let mut source = Peer::connect(writer, ANSWER).context("connect to writer")?;
+    let cursor: Cursor = source
+        .call(&body, 4096)
+        .context("no writer receipt, retry the same request if the outcome is uncertain")?;
+    ensure!(cursor.0 > 0, "invalid writer receipt");
+    let check = json!({"op":"confirmed","cursor":cursor});
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut status = [String::new(), String::new()];
+    loop {
+        for (i, reader) in [a, b].into_iter().enumerate() {
+            let reply = Peer::connect(reader, Duration::from_millis(150))
+                .and_then(|mut peer| peer.call::<bool>(&check, 4096));
+            status[i] = match reply {
+                Ok(true) => return Ok(json!({"cursor":cursor, "confirmed_by":reader})),
+                Ok(false) => "behind".into(),
+                Err(error) => error.to_string(),
+            };
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "writer committed version {}, no replica confirmed it ({a} {}, {b} {}). Retry the same request",
+            cursor.0,
+            status[0],
+            status[1]
+        );
+        thread::sleep(Duration::from_millis(50));
     }
 }

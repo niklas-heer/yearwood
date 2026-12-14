@@ -266,3 +266,119 @@ fn follower_catches_up_after_a_disconnect_and_rejects_writes() -> Result<()> {
     );
     Database::open(&reader)?.verify()
 }
+
+fn commit(writer: &Server, a: &str, b: &str, request: &Value) -> Command {
+    yearwood(&["commit", &writer.address, a, b, &request.to_string()])
+}
+
+#[test]
+fn competing_batches_cannot_both_replace_the_same_head() -> Result<()> {
+    use yearwood::relational::Database;
+    let dir = tempdir()?;
+    let db = dir.path().join("writer");
+    init(&db)?;
+    let writer = Server::start(&db)?;
+    let follow = |name: &str| -> Result<Server> {
+        let file = dir.path().join(name);
+        Database::create_replica(&file)?;
+        Server::launch(&["follow", path(&file)?, "127.0.0.1:0", &writer.address])
+    };
+    let a = follow("a")?;
+    let b = follow("b")?;
+    let edit = |id| json!({"branch":0,"id":id,"expected":0,"commands":[{"op":"buyer","id":id,"name":"Lee"}]});
+    for addr in ["192.0.2.1:7400", &writer.address, &a.address] {
+        assert!(
+            !commit(&writer, &a.address, addr, &edit(3))
+                .output()?
+                .status
+                .success()
+        );
+    }
+    let start = |id| {
+        commit(&writer, &a.address, &b.address, &edit(id))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    let pending = [start(1)?, start(2)?];
+    let mut winners = 0;
+    for (i, p) in pending.into_iter().enumerate() {
+        let out = p.wait_with_output()?;
+        if out.status.success() {
+            winners += 1;
+            let response: Value = serde_json::from_slice(&out.stdout)?;
+            assert_eq!(response["cursor"][0], 2);
+            let reader = if response["confirmed_by"] == a.address {
+                &a
+            } else {
+                assert_eq!(response["confirmed_by"], b.address);
+                &b
+            };
+            let row = reader.client()?.call(json!({"op":"at","version":1}))?;
+            assert_eq!(row["ok"]["command"]["id"], i + 1);
+        } else {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("expected head 0, found 2"));
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(Database::open(&db)?.head(0)?, 2);
+    Ok(())
+}
+
+#[test]
+fn unconfirmed_write_survives_restart_and_a_later_commit() -> Result<()> {
+    use std::net::TcpListener;
+    use yearwood::relational::Database;
+    let dir = tempdir()?;
+    let db = dir.path().join("writer");
+    let file = dir.path().join("replica");
+    init(&db)?;
+    let writer = Server::start(&db)?;
+    let unavailable = TcpListener::bind("127.0.0.1:0")?;
+    let address = unavailable.local_addr()?.to_string();
+    Database::create_replica(&file)?;
+    // This replica stays at genesis until we start following the writer.
+    let paused = Server::start(&file)?;
+    let request = json!({"branch":0,"expected":0,"id":u64::MAX,"commands":[
+        {"op":"create_table","table":"tasks","schema":{"columns":{"done":"boolean"},"indexes":["done"]}},
+        {"op":"put","table":"tasks","key":"a","values":{"done":false}}]});
+    let out = commit(&writer, &address, &paused.address, &request).output()?;
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("writer committed version 3, no replica confirmed")
+    );
+    drop(paused);
+    drop(writer);
+    let writer = Server::start(&db)?;
+    let mut client = writer.client()?;
+    assert_eq!(client.call(json!({"op":"head","branch":0}))?["ok"], 3);
+    let edit =
+        json!({"op":"write","branch":0,"commands":[{"op":"delete","table":"tasks","key":"a"}]});
+    assert_eq!(client.call(edit)?["ok"][0]["version"], 4);
+    let reader = Server::launch(&["follow", path(&file)?, "127.0.0.1:0", &writer.address])?;
+    let out = commit(&writer, &address, &reader.address, &request).output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let response: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(response["cursor"][0], 3);
+    assert_eq!(response["confirmed_by"], reader.address);
+    let rows = reader.client()?.call(
+        json!({"op":"select","table":"tasks","version":3,"filter":{"column":"done","value":false}}),
+    )?;
+    assert_eq!(rows["ok"]["rows"][0]["command"]["key"], "a");
+    let mut conflict = request;
+    conflict["commands"][1]["values"]["done"] = json!(true);
+    let out = commit(&writer, &address, &reader.address, &conflict).output()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("write ID conflict"));
+    assert_eq!(client.call(json!({"op":"head","branch":0}))?["ok"], 4);
+    drop(reader);
+    let copy = Database::open(&file)?;
+    assert!(copy.confirmed(serde_json::from_value(response["cursor"].clone())?)?);
+    copy.verify()
+}

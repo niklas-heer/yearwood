@@ -13,6 +13,7 @@ The [relational workload](docs/relational.md) links shows, buyers and bookings. 
 - [Create a table and query a secondary index](docs/tables.md) on any branch.
 - [Create a shop and replay bookings](docs/relational.md) through the embedded Rust API or the JSON CLI.
 - [Run a writer and local read replicas](docs/service.md) with the same executable.
+- [Retry an atomic batch and wait for a second copy](docs/coordination.md).
 - [Export and restore a history](docs/relational.md#archive-and-verify-a-history) or [test a local S3 backup](docs/s3.md).
 - [Reproduce the 100-million-request run](docs/scaling.md#relational-workload) under a 256 MB memory limit.
 

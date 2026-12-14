@@ -47,7 +47,7 @@ If a request fails or panics, the worker drops its database handle and replies w
 ## Known limits
 
 - A request that hangs blocks the worker. Clients then see timeouts and busy errors, and the process needs a restart.
-- A timeout does not tell the client whether the request was applied. Read the state again before retrying a write.
+- A timeout does not tell the client whether the request was applied. Use [write_once](coordination.md) to retry a batch safely.
 - There is no authentication or encryption. Every local user who can reach the port can read and change the database.
 - The process runs until it is stopped. It has no graceful shutdown.
 - The tests cover process termination. Power loss remains untested.

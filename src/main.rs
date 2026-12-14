@@ -109,7 +109,7 @@ fn main() -> Result<()> {
         "yearwood demo NEW_FILE [SEED] | inspect FILE VERSION | sweep SEEDS | exhaustive";
     #[cfg(feature = "sqlite")]
     let usage = format!(
-        "{USAGE}\nyearwood to-sqlite LOG NEW_DB | to-log DB NEW_LOG\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS"
+        "{USAGE}\nyearwood to-sqlite LOG NEW_DB | to-log DB NEW_LOG\nyearwood init NEW_DB | run DB JSON | serve DB LOOPBACK:PORT\nyearwood export DB NEW_ARCHIVE | restore ARCHIVE NEW_DB | verify DB\nyearwood s3 backup|restore --help\nyearwood replica NEW_DB | sync SOURCE REPLICA\nyearwood follow REPLICA ADDRESS SOURCE_ADDRESS\nyearwood commit WRITER_ADDRESS READER_A READER_B JSON"
     );
     #[cfg(not(feature = "sqlite"))]
     let usage = USAGE;
@@ -118,6 +118,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
     match args.as_slice() {
+        #[cfg(feature = "sqlite")]
+        [cmd, writer, a, b, input] if cmd == "commit" => {
+            let peers = [writer.parse()?, a.parse()?, b.parse()?];
+            println!("{}", service::commit(peers, serde_json::from_str(input)?)?);
+            Ok(())
+        }
         #[cfg(feature = "sqlite")]
         [cmd, path, address, source] if cmd == "follow" => {
             service::follow(Path::new(path), address, source.parse()?)
