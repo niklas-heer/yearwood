@@ -64,3 +64,7 @@ Reads at the new version fill in missing values. Earlier versions and sibling br
 ```
 
 Rust callers pass a `RangeQuery` to `Database::range` and receive a `RangePage` of typed rows. The bounds are inclusive. Equal values sort by primary key. Pass the returned `next` pair as `after` at the same version until it returns null. The optional left join looks up a text key in the other table at that version. A missing match gives `joined: null`. A table with only its original equality indexes scans the chosen index. Apply `alter_table` with the same schema to enable ordered seeks.
+
+## Cost of looking up a schema
+
+Yearwood resolves each table definition once per pinned read or write plan. A later query starts with an empty cache so it can see a different branch or schema. In three pairs of release builds, the [table workload](../examples/tables.rs) read 1,000 indexed pages in 658, 1,274 and 844 ms before caching. The corresponding runs took 373, 309 and 1,224 ms with caching. All six files had the same size. Host load varied enough that one pair regressed. Use the example on your own workload before setting a latency budget.

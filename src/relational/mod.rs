@@ -194,7 +194,12 @@ trait History: TableHistory {
 // Discover ancestry only as far as a miss requires. Each subsequent row
 // in the same transaction can reuse the branch IDs and version cutoffs.
 #[derive(Default)]
-struct Lineage(Vec<(Version, Version)>);
+struct Lineage {
+    segments: Vec<(Version, Version)>,
+    // This lineage belongs to one fixed historical version. Schema changes
+    // inside a pending write are tracked separately in tables::Pending.
+    definitions: HashMap<String, (Schema, Row)>,
+}
 impl Lineage {
     fn segment(
         &mut self,
@@ -203,8 +208,8 @@ impl Lineage {
         depth: usize,
     ) -> Result<Option<(Version, Version)>> {
         ensure!(base >= 0, "invalid version");
-        if depth == self.0.len() {
-            let v = match self.0.last() {
+        if depth == self.segments.len() {
+            let v = match self.segments.last() {
                 None => base,
                 Some(&(0, _)) => return Ok(None),
                 Some(&(branch, cutoff)) => {
@@ -219,9 +224,9 @@ impl Lineage {
             if v == 0 {
                 return Ok(None);
             }
-            self.0.push((history.record(v)?.branch, v));
+            self.segments.push((history.record(v)?.branch, v));
         }
-        Ok(self.0.get(depth).copied())
+        Ok(self.segments.get(depth).copied())
     }
     fn lookup(&mut self, history: &dyn History, base: Version, key: Key) -> Result<Option<Record>> {
         let mut depth = 0;

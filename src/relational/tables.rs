@@ -179,29 +179,48 @@ impl Lineage {
         table: &str,
         key: &str,
     ) -> Result<Option<Record>> {
+        let mut record = self.lookup_row(h, v, table, key)?;
+        if let Some(Command::Put { values, .. } | Command::Applied { values, .. }) =
+            record.as_mut().and_then(|r| r.command.as_mut())
+        {
+            let (_, defaults) = self.definition(h, v, table)?;
+            fill(values, defaults);
+        }
+        Ok(record)
+    }
+    fn lookup_row(
+        &mut self,
+        h: &dyn History,
+        v: Version,
+        table: &str,
+        key: &str,
+    ) -> Result<Option<Record>> {
         let mut depth = 0;
         while let Some((branch, cutoff)) = self.segment(h, v, depth)? {
-            if let Some(mut record) = h.local_row(branch, cutoff, table, key)? {
-                if let Some(Command::Put { values, .. } | Command::Applied { values, .. }) =
-                    &mut record.command
-                    && let Some(Command::AlterTable { defaults, .. }) =
-                        self.row(h, v, table, "")?.and_then(|r| r.command)
-                {
-                    fill(values, &defaults);
-                }
+            if let Some(record) = h.local_row(branch, cutoff, table, key)? {
                 return Ok(Some(record));
             }
             depth += 1;
         }
         Ok(None)
     }
+    fn definition(&mut self, h: &dyn History, v: Version, table: &str) -> Result<&(Schema, Row)> {
+        if !self.definitions.contains_key(table) {
+            let def = match self.lookup_row(h, v, table, "")?.and_then(|r| r.command) {
+                Some(Command::CreateTable { schema, .. }) => (schema, Row::new()),
+                Some(Command::AlterTable {
+                    schema, defaults, ..
+                }) => (schema, defaults),
+                _ => anyhow::bail!("unknown table {table}"),
+            };
+            self.definitions.insert(table.into(), def);
+        }
+        self.definitions
+            .get(table)
+            .context("missing table definition")
+    }
     pub(super) fn schema(&mut self, h: &dyn History, v: Version, table: &str) -> Result<Schema> {
-        let Some(Command::CreateTable { schema, .. } | Command::AlterTable { schema, .. }) =
-            self.row(h, v, table, "")?.and_then(|r| r.command)
-        else {
-            anyhow::bail!("unknown table {table}")
-        };
-        Ok(schema)
+        Ok(self.definition(h, v, table)?.0.clone())
     }
 }
 
