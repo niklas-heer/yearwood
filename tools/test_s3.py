@@ -121,11 +121,23 @@ class S3Transport(unittest.TestCase):
         ]
         run("run", source, json.dumps({"op": "write", "branch": 0, "commands": commands}))
         run("run", source, '{"op":"fork","from":3}')
+        schema = {"columns": {"buyer": "integer"}, "indexes": ["buyer"]}
+        commands = [
+            {"op": "create_table", "table": "orders", "schema": schema},
+            {"op": "put", "table": "orders", "key": "a", "values": {"buyer": 1}},
+        ]
+        batch = json.dumps({"op": "write_once", "branch": 4, "expected": 4, "id": 8, "commands": commands})
+        cursor = run("run", source, batch)
         digest = run("s3", "backup", "--endpoint-url", self.endpoint, source, BUCKET, "shop")
         run("s3", "restore", "--endpoint-url", self.endpoint, "--manifest-sha256", digest, BUCKET, "shop", dest)
         run("verify", dest)
         query = '{"op":"receipt","version":4,"id":1}'
         self.assertEqual(run("run", dest, query), run("run", source, query))
+        self.assertEqual(run("run", dest, batch), cursor)
+        select = {"op": "select", "version": 7, "table": "orders", "filter": {"column": "buyer", "value": 1}}
+        page = json.loads(run("run", dest, json.dumps(select)))
+        self.assertEqual([row["command"] for row in page["rows"]], [commands[1]])
+        self.assertEqual(run("run", dest, '{"op":"head","branch":4}'), "7")
 
     def test_round_trip_restores_identical_bytes(self):
         digest = self.backup()
