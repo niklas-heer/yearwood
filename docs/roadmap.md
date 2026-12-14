@@ -32,11 +32,15 @@ On Linux, install the [build tools](../README.md#development), Python 3.11 or la
 - [Change a schema and join older rows](tables.md#change-a-schema-and-join-older-rows). The [model test](../tests/evolution.rs) checks ordered pagination across forks and deletes.
 - [Require a Morrow condition](functions.md#abort-a-batch-on-a-failed-condition) and [run agent code in a disposable copy](agent.md#run-untrusted-code-on-a-disposable-copy).
 - [Restrict certificates and export service metrics](service.md#restrict-a-client-certificate). [Schedule restore drills](s3.md#automate-a-restore-drill) and recover from a damaged backup.
-- [Split a table across groups](partitions.md). Race transfers and migrate partitions as capacity changes.
+- [Split a table across groups](partitions.md). Race transfers, replay a price change across both groups and migrate partitions as capacity changes.
+- [Check service latency under concurrent writes](service.md#measure-reads-during-writes), [measure restart time](service.md#trade-write-latency-for-crash-recovery-time) and [time the coordinator](cluster.md#measure-coordinator-requests).
+- [Stream every changed decision in a checkpoint](agent.md#stream-all-changes-in-a-checkpoint). Use a [coordinated backup](cluster.md#recover-a-coordinated-history) to restore retry receipts and pinned snapshots.
 - [Disconnect two Linux guests and cut power](recovery-tests.md). Check that an uncertain write has exactly one receipt after recovery.
 
 ## Deployment limits
 
-The cluster and virtual machine checks use synthetic data on one physical host. The separate [hosted backup check](s3.md#use-hetzner-object-storage) used a private Hetzner bucket. Existing independent tenant histories keep separate transaction boundaries. Partitioned tables use one shared directory for atomic publication. Use a [coordinated backup](cluster.md#recover-a-coordinated-history) to recover a logical scope with its receipts and live objects. Back up the directory infrastructure separately.
+The cluster and virtual machine checks use synthetic data on one physical host. The separate [hosted backup check](s3.md#use-hetzner-object-storage) used a private Hetzner bucket. Existing independent tenant histories keep separate transaction boundaries. Partitioned tables use one shared directory for atomic publication. Back up the directory infrastructure separately.
+
+An existing embedded history can seed a single coordinated shard. Partitioned tables currently start in a new namespace with a fixed number of logical partitions. Placement can change as machines come and go. An individual Morrow call must read cells from one partition. Transactions can include several such calls across groups. The [cluster guide](cluster.md#ordering-and-limits) and [partition guide](partitions.md#what-commits-and-what-can-fail) describe the separate transfer limits.
 
 Without a certificate policy, every trusted service client can access all history. In-process compilation requires trusted code. The isolated agent can read its entire disposable copy. Use synthetic data while evaluating the development build.

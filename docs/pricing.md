@@ -63,3 +63,11 @@ The independent scan checked 200 million charges in 44.02 seconds. The scan and 
 These timings cover batched calculations on one machine. They exclude installation, serving traffic and uploading a backup. The smaller [interactive demo](../README.md#try-a-pricing-replay) runs on ordinary typed rows.
 
 The agent repeated the full experiment on a second branch. Replay and report generation together took 144.96 seconds, starting from the existing database. Both reports agreed on every customer amount. Ten cold CLI reads of the first batch after both replays took 12.14 ms at the median and 40.73 ms at the slowest. These times include process startup, decoding 800 results and parsing the JSON reply. Each probe started with zero cached file pages. The final integrity check covered all three histories in 59.31 seconds.
+
+### Repeat the check on the ordered index build
+
+A fresh run with the engine at `0696bd7` recorded 100 million orders in 43.49 seconds. Replay took 77.87 seconds, including the restart. The independent calculation checked both sets of 100 million charges in 34.79 seconds. The scan and full verification together took 72.30 seconds. The file occupied 8,589,938,688 bytes. Peak process RSS was 50,396 KiB. The cgroup limit was 256,000,000 bytes including the file cache, with swap disabled.
+
+The report took 56.83 seconds and peaked at 77,520 KiB RSS under the same limit. All 100,000 customer rows matched a separate calculation of the original amount, corrected amount, refund and number of changed orders. The refund total was 61,178,002,966 cents.
+
+Use `python3 -B tools/cold_pricing.py target/release/yearwood orders.db` on the closed synthetic database. The Linux probe asks the kernel to evict the file and uses `fincore` to require zero cached pages before each read. It measures process launch through parsing the first batch of 800 charges. Two sets of ten reads with the CLI at `a9c8dac` had medians of 23.98 and 21.37 ms. The slowest read took 49.35 ms. The file held the original and one replay branch. Other build and test jobs shared the host during part of the exercise.

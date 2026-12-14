@@ -6,7 +6,10 @@ The development build reports 0.2.0-dev. [Run the demonstration and recovery che
 - Export a running writer at a fixed commit. Verify backups on local S3, AWS or Hetzner. Automate restore drills and recover from a trusted catalog.
 - Add typed columns and indexes on a branch. Page through ordered ranges and join historical rows. Use a Morrow condition to abort a batch.
 - Restrict service clients by certificate, export Prometheus counters and run disposable agent copies in Linux namespaces.
-- Publish table changes across storage groups atomically in a new partitioned database. Migrate partitions when placement changes.
+- Read committed snapshots while the writer flushes independent branches together. Shut down cleanly on Unix or enable quick repair for crash recovery.
+- Transfer large transactions to followers in pages. Use `-` to read a CLI request from standard input. Stream all changes in one replay checkpoint with `impact-stream`.
+- Pin snapshots, fork, replay and publish table changes atomically across storage groups in a new partitioned database. Migrate partitions when placement changes.
+- Restore a coordinated backup into a fresh scope with the original retry receipts, branch mappings and referenced objects.
 - Coordinate forks and replay across clients. Place independent tenant histories, store large commits in S3 and retry through authenticated Yearwood endpoints.
 
 The new build reads existing redb histories. Fresh files use one ordered index for equality and range queries. Older builds reject the new file tag. Use export and restore to move compatible commands between builds. Upgrade all readers before using maps, schema changes or transaction checks. Version 0.1.0 cannot decode these records. Keep an export of the original history before upgrading.

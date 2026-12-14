@@ -12,11 +12,11 @@ The [relational workload](docs/relational.md) links shows, buyers and bookings. 
 
 Run `mise run showcase` from a trusted checkout with the [build tools](#development) and Python 3.11 or later. Open the printed HTML path to review 100,001 orders and download the affected customers as CSV. The [roadmap](docs/roadmap.md) shows how to test all eight stages.
 
-The development build reports `0.2.0-dev`. Build from source for agent replay, customer reports, live backups and cluster endpoints. Upgrade all readers before writing maps, schema changes or transaction checks. The published 0.1.0 binary cannot read those records.
+The development build reports `0.2.0-dev`. Build from source for agent replay, customer reports, live backups and cluster endpoints. Upgrade all readers before writing maps, schema changes or transaction checks. The published 0.1.0 binary cannot read those records or open the new ordered index format. Keep the old file and [test an export and restore](docs/tables.md#change-a-schema-and-join-older-rows) before upgrading.
 
 ## Install 0.1.0
 
-Download the Linux x86-64 archive and `SHA256SUMS` from [GitHub Releases](https://github.com/niklas-heer/yearwood/releases). On Linux, run `sha256sum --check --ignore-missing SHA256SUMS` in the download directory and check that the archive reports `OK`. Extract it and run `./yearwood --version` from the extracted directory.
+Get the Linux x86-64 archive and `SHA256SUMS` from [GitHub Releases](https://github.com/niklas-heer/yearwood/releases). Run `sha256sum --check --ignore-missing SHA256SUMS` in the download directory. Check that the archive reports `OK`. Extract it and run `./yearwood --version` from the extracted directory.
 
 To build from source, install Rust with rustup, a C compiler and CMake. The checkout pins the Rust toolchain. Run `cargo build --locked --release`. A source build places the binary in `target/release/yearwood`. The S3 transport, cluster integrations and example agent use Python.
 
@@ -38,7 +38,8 @@ You can also [replay 100 million orders](docs/pricing.md) and export customer re
 - [Run a writer and local read replicas](docs/service.md) with the same executable.
 - [Retry an atomic batch and wait for a second copy](docs/coordination.md).
 - [Coordinate authenticated writes across shards](docs/cluster.md) with etcd. [Try two service endpoints](docs/cluster.md#serve-a-shard-to-application-clients) for automatic client failover.
-- [Update rows on separate storage groups atomically](docs/partitions.md) and move partitions as capacity changes.
+- [Update rows on separate storage groups atomically](docs/partitions.md), pin a snapshot and replay a new Morrow function across the groups.
+- [Recover a whole cluster history](docs/cluster.md#recover-a-coordinated-history) with its branch receipts, pins and referenced objects.
 - [Export and restore a history](docs/relational.md#archive-and-verify-a-history) or [back up a live writer to S3](docs/s3.md).
 - [Reproduce the 100-million-request run](docs/scaling.md#relational-workload) under a 256 MB memory limit.
 

@@ -25,7 +25,7 @@ The [test](../tools/test_vm.py) creates two independent Linux guests with separa
 4. Boot from the same disks. Run `verify` before opening each service. Check the acknowledged cursor and retry receipt.
 5. Send another write and kill the writer without reading its reply. Reboot and retry. Require exactly one complete batch and matching digests on both machines.
 
-One run acknowledged 3,000 isolated writes in 59.552 seconds. A second run under concurrent load took 74.967 seconds. Both disks passed verification after restart. The second run also checked the follower every ten seconds and recovered a lost reply. Serial I/O contributes to elapsed time. The guests share a physical host. Killing QEMU removes guest memory while the host storage stays powered. The test cannot establish durability through loss of controller power or a host filesystem failure.
+One run acknowledged 3,000 isolated writes in 59.552 seconds. A second run under concurrent load took 74.967 seconds. Both disks passed verification after restart. The second run also checked the follower every ten seconds and recovered a lost reply. A later run with paged replication completed 3,000 isolated writes in 81.140 seconds and passed both reboot checks. Serial I/O contributes to elapsed time. The guests share a physical host. Killing QEMU removes guest memory while the host storage stays powered. The test cannot establish durability through loss of controller power or a host filesystem failure.
 
 ## Concurrent service workload
 
