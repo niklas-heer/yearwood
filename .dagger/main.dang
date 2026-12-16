@@ -1,0 +1,19 @@
+"""Check the recorded website sale against a fresh database."""
+type YearwoodCi {
+  pub source: Directory! @defaultPath("/") @ignorePatterns([
+    "*", "!Cargo.toml", "!Cargo.lock", "!src", "!tests", "!tools",
+    "!examples", "!original.mr", "!fixed.mr", "!website",
+    "website/.wrangler", "website/node_modules",
+  ])
+
+  pub replay: String! {
+    container
+      .from("rust:1.97.1-bookworm")
+      .withWorkdir("/src")
+      .withDirectory("/src", source)
+      .withMountedCache("/usr/local/cargo/registry", cacheVolume("yearwood-registry"))
+      .withMountedCache("/src/target", cacheVolume("yearwood-replay-target"), sharing: CacheSharingMode.LOCKED)
+      .withExec(["cargo", "test", "--locked", "--no-default-features", "--test", "replay_cli"])
+      .stdout
+  }
+}

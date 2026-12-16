@@ -1,0 +1,159 @@
+@font-face {
+  font-family: Fraunces;
+  src: url(/fraunces.woff2) format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+:root {
+  --ink: #12392e;
+  --pine: #184a39;
+  --paper: #f8f6ed;
+  --line: #c9cdbf;
+  --rust: #ae431e;
+  --serif: Fraunces, Georgia, serif;
+  color: var(--ink);
+  background: var(--paper);
+  font: 16px/1.55 system-ui, sans-serif;
+  scroll-behavior: smooth;
+}
+* { box-sizing: border-box }
+body, h1, h2, p, pre { margin: 0 }
+a { color: inherit; text-underline-offset: .2em }
+a:hover { color: var(--rust) }
+button, input { cursor: pointer; color: inherit; font: inherit }
+button { border: 0; background: none; padding: 0 }
+button:disabled { opacity: .4; cursor: default }
+:focus-visible { outline: 3px solid #d87834; outline-offset: 3px }
+.wrap { width: min(86%, 1150px); margin-inline: auto }
+nav, footer, .actions, .brand, .button, .label, .toolbar, .control, .switch { display: flex; align-items: center }
+nav, footer { gap: clamp(18px, 3vw, 44px); font-weight: 550; font-size: .94rem; min-height: 84px }
+nav a, footer a, .actions a { text-decoration: none }
+.brand { font: 600 1.8rem var(--serif); letter-spacing: -.055em; gap: .34em; margin-right: auto }
+.github { border: 1px solid #8a9c8b; padding: 8px 17px; border-radius: 6px }
+.github span, .link span { margin-left: .35rem; font-size: 1.08rem }
+header { border-bottom: 1px solid var(--line) }
+.hero { position: relative; isolation: isolate; overflow: hidden; border-bottom: 1px solid var(--line) }
+.hero::before {
+  content: ""; position: absolute; z-index: -1; inset: 0 0 0 auto; width: max(66%, 730px);
+  background: url(/valley.webp) right bottom / 100% auto no-repeat;
+  mask-image: linear-gradient(90deg, transparent 2%, #0001 11%, #000 44%);
+}
+.hero .wrap { padding-block: clamp(62px, 6.1vw, 116px) clamp(72px, 7vw, 140px) }
+.label { color: #42604f; font: 600 .74rem/1.4 ui-monospace, Menlo, monospace; letter-spacing: .103em; text-transform: uppercase; gap: 12px }
+.dot { height: 8px; width: 8px; border-radius: 50%; background: #c45b2e }
+h1, h2 { font-family: var(--serif); font-weight: 475; line-height: 1.01; letter-spacing: -.055em; text-wrap: balance }
+h1 { font-size: clamp(3.35rem, 5.95vw, 5.75rem); margin: 22px 0 }
+h1 span { color: #c7592c }
+.lead { font-size: clamp(1.05rem, 1.33vw, 1.26rem); max-width: min(47%, 490px); color: #354d42; line-height: 1.6 }
+.actions { margin-top: 32px; gap: 28px; font-size: .97rem; font-weight: 600 }
+.button { padding: 15px 23px; border-radius: 7px; color: #fffef4; background: var(--pine); gap: 12px }
+.button:hover, #play:hover { background: #0a3226; color: white }
+.button svg { width: 14px }
+.demo { padding-block: 70px }
+.dash { width: 32px; border-top: 1px solid }
+.demo > .label, .install .label { color: var(--rust) }
+h2 { font-size: clamp(2.2rem, 4vw, 3.65rem); margin: 18px 0; letter-spacing: -.045em }
+.intro, .install p:not(.label), details p { font-size: 1.07rem; color: #395347; max-width: 720px; margin-bottom: 1em }
+#lab { border: 1px solid #bac4b6; border-radius: 14px; background: #fffdf6; margin-top: 32px; overflow: hidden; box-shadow: 0 8px 25px #153d3409 }
+.toolbar, .control { justify-content: space-between; padding: 17px 26px; font-size: .93rem; font-weight: 550 }
+.switch { background: #e9ebdf; border-radius: 7px; padding: 4px }
+.switch button, .control button { padding: 10px 20px; border-radius: 5px }
+button[aria-pressed=true], #play { color: #fffef4; background: var(--pine) }
+.switch button[aria-pressed=false]:hover, #reset:hover { color: var(--rust) }
+#reset span { font-size: 1.3em; vertical-align: middle; margin-right: 4px }
+.display { display: grid; grid-template-columns: 1.14fr 1fr; border-top: 1px solid var(--line) }
+.display .label { justify-content: space-between; font-size: .7rem }
+.stage { padding: 30px 7%; color: #fffdf3; background: radial-gradient(ellipse at 50% 30%, #2b6250, #11392f 80%) }
+.stage .label { color: #cbd9c5 }
+#tickets { display: flex; justify-content: center; gap: 4%; margin: 34px 0 }
+.ticket {
+  flex: 1; background: #fbebc9; color: #193f32; text-align: center; max-width: 142px;
+  padding: 14px 0 12px; border-radius: 6px; border-top: 6px solid #e48a54;
+  mask: radial-gradient(circle 8px at 0 calc(100% - 39px), transparent 95%, black) left / 51% 100% no-repeat,
+        radial-gradient(circle 8px at 100% calc(100% - 39px), transparent 95%, black) right / 51% 100% no-repeat;
+}
+.ticket[data-owner="1"] { background: #c8dfcc; border-color: #69a282 }
+.ticket[data-owner="2"] { background: #f1c7ab; border-color: #cf673b }
+.ticket.empty { color: #d3ddc9; background: #ffffff0d; border: 1px dashed #afc7ae }
+.ticket small { font: 600 .72rem monospace; letter-spacing: .12em }
+.ticket strong { display: block; font: 520 clamp(1.1rem, 2.3vw, 2rem) var(--serif); letter-spacing: -.04em; padding: 14px 0 22px; border-bottom: 1px dashed #38564888 }
+.ticket i { display: block; width: 64%; height: 16px; margin: 11px auto 0; background: repeating-linear-gradient(90deg,currentColor 0 1px, transparent 1px 3px,currentColor 3px 6px,transparent 6px 8px,currentColor 8px 10px,transparent 10px 11px); opacity: .72 }
+#summary { font-size: 1rem; line-height: 1.55; min-height: 4.7em; max-width: 465px }
+.ledger { padding: 30px 7% 20px }
+#orders { margin-top: 14px }
+#orders button { display: grid; grid-template-columns: 32px 1fr auto; align-items: center; gap: 8px; width: 100%; padding: 12px 9px; text-align: left; border-top: 1px solid #d8ddcf; font-size: .95rem }
+#orders button:hover, #orders [aria-current=step] { background: #eef0e5 }
+#orders button span { font: .8rem monospace; color: #56685e }
+#orders b { font-size: .84rem; font-weight: 600; color: #526357 }
+#orders .sold { color: #1b6542 }
+#orders .limit { color: var(--rust) }
+.control { gap: 10px; grid-column: 1 / -1; grid-row: 2; border-top: 1px solid var(--line) }
+.control button { border: 1px solid var(--line); padding: 9px 14px }
+.control button:not(#play):enabled:hover { background: #eef0e5 }
+#play { min-width: 128px }
+input { flex: 1; min-width: 0; height: 32px; accent-color: var(--pine); margin-left: 14px }
+details { margin-top: 24px }
+summary { cursor: pointer; font-weight: 600; padding-block: 10px }
+details p { margin-top: 12px }
+.install { background: #e9ebdf; border-block: 1px solid var(--line) }
+.install .wrap { display: grid; grid-template-columns: 1fr 1.1fr; gap: 7%; align-items: center; padding-block: 70px }
+.terminal { position: relative; background: var(--ink); color: #fffae5; border-radius: 10px; padding: 56px 26px 32px; min-width: 0 }
+pre { overflow: auto; font-size: clamp(.85rem, 1.2vw, 1rem); line-height: 1.75 }
+#copy { position: absolute; top: 14px; right: 18px; color: #dfebdc; font-size: .9rem; border-bottom: 1px solid }
+footer { min-height: 110px }
+footer .brand { font-size: 1.35rem }
+@media (min-width: 1660px) {
+  .hero::before { width: 1070px; right: calc(50% - 885px); mask-image: linear-gradient(90deg,transparent 3%,black 42%,black 83%,transparent) }
+}
+@media (max-width: 1050px) {
+  .hero::before { width: 72%; mask-image: linear-gradient(90deg,transparent 18%,#0001 27%,black 58%) }
+  .stage, .ledger { padding: 26px 5% }
+}
+@media (max-width: 800px) {
+  .wrap { width: 90% }
+  .hero .wrap { padding-block: 48px 49vw }
+  .hero::before { width: 100%; mask-image: linear-gradient(transparent 12%,black 45%) }
+  .lead { max-width: 540px }
+  h1 { font-size: clamp(2.4rem, 9.55vw, 4.25rem) }
+  .display, .install .wrap { grid-template-columns: 1fr }
+  .control { border-bottom: 1px solid var(--line) }
+  .install .wrap { gap: 18px }
+  .ticket strong { font-size: 1.55rem }
+  .demo, .install .wrap { padding-block: 42px }
+  #summary { min-height: 3.2em; max-width: none }
+  nav,footer { min-height: 74px; gap: 18px }
+}
+@media (max-width: 580px) {
+  .brand { font-size: 1.36rem }
+  .brand img { width: 30px; height: 30px }
+  nav,footer { font-size: .84rem; gap: 14px }
+  .github { padding: 6px 9px }
+  .docs, footer .brand img { display: none }
+  .hero::before { background-size: 108% auto; mask-image: linear-gradient(transparent 37%,black 63%) }
+  .hero .wrap { padding-block: 38px 57vw }
+  .actions { margin-top: 24px; font-size: .9rem; gap: 20px }
+  .button { padding: 13px 15px; gap: 8px }
+  .label { font-size: .67rem }
+  .lead, .intro, details p, .install p:not(.label) { font-size: 1rem }
+  .toolbar, .control { padding: 12px; font-size: .84rem }
+  .switch button { padding: 10px 12px }
+  .stage, .ledger { padding: 18px 5% }
+  #tickets { margin: 18px 0 }
+  .ticket strong { padding: 6px 0 12px; font-size: 1.2rem }
+  .ticket { padding-top: 6px }
+  #summary { font-size: .92rem; min-height: 4.7em }
+  .control { flex-wrap: wrap; justify-content: center }
+  input { flex-basis: 100%; margin: 0 }
+  .terminal { padding-inline: 12px }
+  pre { font-size: .77rem }
+  #orders button { font-size: .88rem; padding: 11px 5px; grid-template-columns: 22px auto auto }
+  #orders b { text-align: right }
+}
+@media (max-width: 385px) {
+  nav a[href="#install"], footer .brand { display: none }
+  .switch button { padding-inline: 7px }
+  h1 { font-size: 10.4vw }
+  .hero .label { font-size: .58rem; gap: 7px }
+  .toolbar { padding-inline: 6px }
+}
+@media (prefers-reduced-motion: reduce) { :root { scroll-behavior: auto } }

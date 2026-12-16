@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Yearwood · An embedded database with replayable history</title>
+  <meta name="description" content="Branch a ticket sale, fix a booking rule and replay the same orders. Explore Yearwood, an experimental embedded database written in Rust.">
+  <link rel="canonical" href="https://yearwood.nheer.io/">
+  <link rel="icon" href="/mark.svg">
+  <link rel="preload" href="/fraunces.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/site.css">
+  <script defer src="/replay.js"></script>
+</head>
+<body>
+  <header><nav class="wrap" aria-label="Main">
+    <a class="brand" href="/"><img src="/mark.svg" alt="" width="39" height="39">Yearwood</a>
+    <a href="#demo">Demo</a>
+    <a href="#install">Install</a>
+    <a class="docs" href="https://github.com/niklas-heer/yearwood#try-the-relational-store">Docs</a>
+    <a class="github" href="https://github.com/niklas-heer/yearwood">GitHub <span aria-hidden="true">↗</span></a>
+  </nav></header>
+  <main>
+    <section class="hero">
+      <div class="wrap">
+        <p class="label"><span class="dot"></span>Experimental embedded database &nbsp; / &nbsp; Rust</p>
+        <h1>The database<br>you won’t outgrow<span>.</span></h1>
+        <p class="lead">Start with one local file. Branch from any point in its history and replay the same requests with a new rule. Your original data stays intact.</p>
+        <div class="actions">
+          <a class="button" href="#demo"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1 15 8 3 15Z" fill="currentColor"/></svg>Replay a sale</a>
+          <a class="link" href="#install">Run locally <span aria-hidden="true">↓</span></a>
+        </div>
+      </div>
+    </section>
+    <section class="wrap demo" id="demo" aria-labelledby="demo-title">
+      <p class="label">Recorded replay <span class="dash"></span> Seed 915</p>
+      <h2 id="demo-title">Who gets the last three seats?</h2>
+      <p class="intro">There’s a two-ticket limit. The shop checks what each buyer already owns and forgets to count the tickets in their basket. Switch rules to see who missed out.</p>
+      <div id="lab" hidden>
+        <div class="toolbar">
+          <div class="switch" role="group" aria-label="Booking rule">
+            <button type="button" data-rule="original" aria-pressed="true">Original rule</button>
+            <button type="button" data-rule="fixed" aria-pressed="false">Fixed rule</button>
+          </div>
+          <button type="button" id="reset"><span aria-hidden="true">↺</span> Reset</button>
+        </div>
+        <div class="display">
+          <div class="stage">
+            <div class="label"><span id="version"></span><span id="count"></span></div>
+            <div id="tickets"></div>
+            <div aria-live="polite" aria-atomic="true" id="summary"></div>
+          </div>
+          <div class="control">
+            <button id="prev" type="button" aria-label="Previous request">←</button>
+            <button id="play" type="button">Play sale</button>
+            <button id="next" type="button" aria-label="Next request">→</button>
+            <input type="range" min="0" max="6" value="6" id="scrub" aria-label="Requests processed">
+          </div>
+          <div class="ledger">
+            <div class="label"><span>Booking requests</span><span id="progress"></span></div>
+            <div id="orders"></div>
+          </div>
+        </div>
+      </div>
+      <p id="loading">The original sale gave one buyer all three seats. On a new branch, three buyers get one each. <a href="#install">Reproduce both results locally.</a></p>
+      <details>
+        <summary>What changed in the database?</summary>
+        <p>Yearwood recorded all six requests, including the ones it declined. The first booking was valid. At version 7, Yearwood created a branch from version 1 and replayed the remaining five requests there.</p>
+        <p>The new rule checks <code>owned + quantity &gt; 2</code>. It declines the second order and accepts the next two. The original sale at version 6 and the replay at version 12 are both still readable.</p>
+        <p>This page plays back data from the <a href="/sale.json">recorded CLI run</a>. The buyer names stand in for numeric IDs. You can compare the <a href="https://github.com/niklas-heer/yearwood/blob/main/original.mr">original</a> and <a href="https://github.com/niklas-heer/yearwood/blob/main/fixed.mr">fixed</a> Morrow functions.</p>
+      </details>
+    </section>
+    <section class="install" id="install">
+      <div class="wrap">
+        <div>
+          <p class="label">Run locally</p>
+          <h2>Replay it yourself.</h2>
+          <p>Install Yearwood with Homebrew or <a href="https://github.com/niklas-heer/yearwood/releases">download a release</a>. Run these commands in an empty directory.</p>
+          <p>Yearwood is experimental. Use disposable data while the storage formats evolve.</p>
+        </div>
+        <div class="terminal">
+          <button id="copy" type="button" hidden>Copy</button>
+          <pre><code id="commands">brew install niklas-heer/tap/yearwood
+
+yearwood demo show.yw 915
+yearwood inspect show.yw 6
+yearwood inspect show.yw 12</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap"><a class="brand" href="/"><img src="/mark.svg" alt="" width="30" height="30">Yearwood</a><a href="https://nheer.com/projects/yearwood/">The story</a><a href="https://nheer.com/projects/">More projects ↗</a></footer>
+</body>
+</html>

@@ -6,6 +6,8 @@ Yearwood is an experimental embedded database written in Rust. The goal is to st
 
 Imagine a ticket shop that accidentally lets one buyer take every seat. When you fix the booking rule, which other buyers would have received tickets? Yearwood explores how to answer that question by branching from an earlier version and replaying the same requests. You can compare the outcomes without changing the original sales.
 
+[Replay the sale in your browser](https://yearwood.nheer.io/#demo). Switch between the two booking rules and step through all six requests. The [website](website/README.md) uses a recording from the CLI example below.
+
 The [relational workload](docs/relational.md) links shows, buyers and bookings. The three-seat demo below still uses its original format. Both formats are experimental. Use disposable data only.
 
 ## Install 0.2.0

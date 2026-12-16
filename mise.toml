@@ -1,4 +1,5 @@
 [tools]
+dagger = "0.21.9"
 rust = { version = "1.97.1", profile = "minimal", components = ["clippy", "rustfmt", "rust-analyzer", "rust-src"] }
 
 [tasks.check]
@@ -66,3 +67,7 @@ run_storage_check tools/test_s3.py
 run_storage_check tools/test_cluster.py "$exe" "$etcd" --objects
 run_storage_check tools/test_growth.py "$exe" "$PWD/target/release/examples/pricing" "$etcd"
 '''
+
+[tasks.ci-website]
+description = "Check the website replay against the CLI on Linux"
+run = "dagger call replay"

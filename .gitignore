@@ -6,3 +6,5 @@
 *.db-wal
 *.db-shm
 *.yw
+/website/.wrangler/
+/.wrangler/

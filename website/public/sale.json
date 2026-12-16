@@ -1,0 +1,167 @@
+{
+  "requests": [
+    {
+      "fixed": {
+        "decision": "Sold",
+        "seats": [
+          1,
+          0,
+          0,
+          0
+        ],
+        "version": 1
+      },
+      "original": {
+        "decision": "Sold",
+        "seats": [
+          1,
+          0,
+          0,
+          0
+        ],
+        "version": 1
+      },
+      "request": {
+        "buyer": 0,
+        "id": 1,
+        "quantity": 1
+      }
+    },
+    {
+      "fixed": {
+        "decision": "Limit",
+        "seats": [
+          1,
+          0,
+          0,
+          0
+        ],
+        "version": 8
+      },
+      "original": {
+        "decision": "Sold",
+        "seats": [
+          3,
+          0,
+          0,
+          0
+        ],
+        "version": 2
+      },
+      "request": {
+        "buyer": 0,
+        "id": 2,
+        "quantity": 2
+      }
+    },
+    {
+      "fixed": {
+        "decision": "Sold",
+        "seats": [
+          1,
+          1,
+          0,
+          0
+        ],
+        "version": 9
+      },
+      "original": {
+        "decision": "Full",
+        "seats": [
+          3,
+          0,
+          0,
+          0
+        ],
+        "version": 3
+      },
+      "request": {
+        "buyer": 1,
+        "id": 3,
+        "quantity": 1
+      }
+    },
+    {
+      "fixed": {
+        "decision": "Sold",
+        "seats": [
+          1,
+          1,
+          1,
+          0
+        ],
+        "version": 10
+      },
+      "original": {
+        "decision": "Full",
+        "seats": [
+          3,
+          0,
+          0,
+          0
+        ],
+        "version": 4
+      },
+      "request": {
+        "buyer": 2,
+        "id": 4,
+        "quantity": 1
+      }
+    },
+    {
+      "fixed": {
+        "decision": "Full",
+        "seats": [
+          1,
+          1,
+          1,
+          0
+        ],
+        "version": 11
+      },
+      "original": {
+        "decision": "Full",
+        "seats": [
+          3,
+          0,
+          0,
+          0
+        ],
+        "version": 5
+      },
+      "request": {
+        "buyer": 1,
+        "id": 5,
+        "quantity": 1
+      }
+    },
+    {
+      "fixed": {
+        "decision": "Full",
+        "seats": [
+          1,
+          1,
+          1,
+          0
+        ],
+        "version": 12
+      },
+      "original": {
+        "decision": "Full",
+        "seats": [
+          3,
+          0,
+          0,
+          0
+        ],
+        "version": 6
+      },
+      "request": {
+        "buyer": 3,
+        "id": 6,
+        "quantity": 1
+      }
+    }
+  ],
+  "seed": 915
+}
