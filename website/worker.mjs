@@ -32,12 +32,15 @@ export default {
       headers.get("X-Site-Event") !== "1" ||
       headers.get("DNT") === "1" ||
       headers.get("Sec-GPC") === "1" ||
-      request.body !== null ||
+      (request.body !== null && headers.get("Content-Length") !== "0") ||
       /bot|crawler|spider|headless/i.test(headers.get("User-Agent") ?? "")
     )
       return new Response(null, { status: 204 });
 
     try {
+      // workerd can supply an empty stream for a zero-length POST.
+      if (request.body && (await request.arrayBuffer()).byteLength !== 0)
+        return new Response(null, { status: 204 });
       // Cap bursts per event at the edge without a per-visitor key.
       const { success } = await env.EVENT_LIMIT.limit({ key: event });
       if (success && !(await env.COUNTERS.record(event)))

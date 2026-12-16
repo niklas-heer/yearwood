@@ -34,6 +34,7 @@ test("only fixed same-origin events reach the counter service", async () => {
     request("view", { "X-Site-Event": "0" }),
     request("view", {}, { method: "GET" }),
     request("view", {}, { body: "ignored" }),
+    request("view", { "Content-Length": "0" }, { body: "ignored" }),
     request("view", { DNT: "1" }),
     request("view", { "Sec-GPC": "1" }),
     request("view", { "User-Agent": "crawler" }),
@@ -56,6 +57,16 @@ test("only fixed same-origin events reach the counter service", async () => {
     assert.equal(response.status, 204);
     assert.deepEqual(calls.pop(), [event]);
   }
+  // workerd exposes an empty POST as a stream with Content-Length: 0.
+  const empty = request(
+    "view",
+    { "Content-Length": "0" },
+    { body: new Uint8Array() },
+  );
+  assert.ok(empty.body);
+  await worker.fetch(empty, env);
+  assert.deepEqual(calls.pop(), ["view"]);
+
   env.EVENT_LIMIT.limit = () => ({ success: false });
   await worker.fetch(request("view"), env);
   assert.deepEqual(calls, []);
