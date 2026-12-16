@@ -1,5 +1,30 @@
 "use strict";
 
+// Only in-memory flags. Each page can contribute at most one of each action.
+const sent = new Set();
+function count(event) {
+  if (location.origin !== "https://yearwood.nheer.io" || navigator.doNotTrack === "1" ||
+      navigator.globalPrivacyControl || navigator.webdriver || sent.has(event)) return;
+  sent.add(event);
+  fetch("/_events/" + event, {
+    method: "POST", credentials: "omit", referrerPolicy: "no-referrer",
+    headers: { "X-Site-Event": "1" }, keepalive: true, redirect: "error",
+  }).catch(() => {});
+}
+
+function visible() {
+  if (document.visibilityState !== "visible") return;
+  count("view");
+  document.removeEventListener("visibilitychange", visible);
+}
+document.addEventListener("visibilitychange", visible);
+visible();
+
+document.addEventListener("click", event => {
+  const link = event.target.closest("a[data-event]");
+  if (link) count(link.dataset.event);
+});
+
 const byId = id => document.getElementById(id);
 const buyers = ["Ada", "Ben", "Cleo", "Dan"];
 const labels = { Sold: "Sold", Full: "Sold out", Limit: "Over limit" };
@@ -80,12 +105,17 @@ function start({requests}) {
   }
 
   function jump(index) {
+    if (index !== step) count("engage");
     pause();
     step = index;
     render();
   }
 
   rules.forEach(button => button.addEventListener("click", () => {
+    if (rule !== button.dataset.rule) {
+      count("engage");
+      count("compare");
+    }
     rule = button.dataset.rule;
     jump(step);
   }));
@@ -93,16 +123,23 @@ function start({requests}) {
   scrub.addEventListener("input", () => jump(scrub.valueAsNumber));
   byId("reset").onclick = () => {
     rule = "original";
-    jump(0);
+    pause();
+    step = 0;
+    render();
   };
   byId("prev").onclick = () => jump(step - 1);
   byId("next").onclick = () => jump(step + 1);
   play.onclick = () => {
     if (timer) return jump(step);
+    count("engage");
+    count("play");
     if (step === requests.length) step = 0;
     function advance() {
       step++;
-      if (step === requests.length) pause();
+      if (step === requests.length) {
+        count("complete");
+        pause();
+      }
       render();
     }
     timer = setInterval(advance, 3500);
@@ -123,6 +160,7 @@ if (navigator.clipboard) {
   copy.onclick = async () => {
     try {
       await navigator.clipboard.writeText(byId("commands").textContent);
+      count("copy");
       copy.textContent = "Copied";
     } catch {
       copy.textContent = "Select the commands to copy";

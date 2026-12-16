@@ -16,8 +16,8 @@
     <a class="brand" href="/"><img src="/mark.svg" alt="" width="39" height="39">Yearwood</a>
     <a href="#demo">Demo</a>
     <a href="#install">Install</a>
-    <a class="docs" href="https://github.com/niklas-heer/yearwood#try-the-relational-store">Docs</a>
-    <a class="github" href="https://github.com/niklas-heer/yearwood">GitHub <span aria-hidden="true">↗</span></a>
+    <a class="docs" data-event="docs" href="https://github.com/niklas-heer/yearwood#try-the-relational-store">Docs</a>
+    <a class="github" data-event="github" href="https://github.com/niklas-heer/yearwood">GitHub <span aria-hidden="true">↗</span></a>
   </nav></header>
   <main>
     <section class="hero">
@@ -68,13 +68,18 @@
         <p>The new rule checks <code>owned + quantity &gt; 2</code>. It declines the second order and accepts the next two. The original sale at version 6 and the replay at version 12 are both still readable.</p>
         <p>This page plays back data from the <a href="/sale.json">recorded CLI run</a>. The buyer names stand in for numeric IDs. You can compare the <a href="https://github.com/niklas-heer/yearwood/blob/main/original.mr">original</a> and <a href="https://github.com/niklas-heer/yearwood/blob/main/fixed.mr">fixed</a> Morrow functions.</p>
       </details>
+      <details>
+        <summary>What does this site count?</summary>
+        <p>I count page loads, demo interactions, playback starts and finishes, rule changes, command copies and clicks on GitHub, Docs and releases. Each counts once per page load.</p>
+        <p>These daily counters use no cookies or visitor IDs. They skip browsers that signal Do Not Track or Global Privacy Control. The Yearwood database sends no usage data.</p>
+      </details>
     </section>
     <section class="install" id="install">
       <div class="wrap">
         <div>
           <p class="label">Run locally</p>
           <h2>Replay it yourself.</h2>
-          <p>Install Yearwood with Homebrew or <a href="https://github.com/niklas-heer/yearwood/releases">download a release</a>. Run these commands in an empty directory.</p>
+          <p>Install Yearwood with Homebrew or <a data-event="release" href="https://github.com/niklas-heer/yearwood/releases">download a release</a>. Run these commands in an empty directory.</p>
           <p>Yearwood is experimental. Use disposable data while the storage formats evolve.</p>
         </div>
         <div class="terminal">
