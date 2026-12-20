@@ -25,7 +25,7 @@ The original charge is 240 cents. The new one is 220. Inspect either with `get` 
 
 A function exports `apply` with up to 32 arguments. Each argument is a literal or a cell reference such as `{"table":"prices","key":"item","column":"cents"}`. Replay resolves references again on the new branch. Use literals to record external inputs. The target must already exist and the result must match its column type.
 
-Yearwood uses Morrow 1.1.0, an empty host linker and 1,024 units of execution fuel per call. Source can use up to 16 KiB. Each saved call and its resulting row must fit in 32 KiB of compact JSON. Use trusted code. Fuel limits execution and does not isolate compilation or memory use.
+Yearwood uses Morrow 1.5.0, an empty host linker and 1,024 units of execution fuel per call. Source can use up to 16 KiB. Each saved call and its resulting row must fit in 32 KiB of compact JSON. Use trusted code. Fuel limits execution and does not isolate compilation or memory use.
 
 ## Large histories
 

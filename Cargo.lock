@@ -218,18 +218,18 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "morrow-bytecode"
-version = "1.1.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "228e80f8cc84cfaccb1a4d9f7e6630933b3c82310daccb38bcf395f38bfdd4bc"
+checksum = "52630346a1a6f6a2abc5ed7b16bfc4895200f09b3a7e9f0a5dfc7df19f7071a8"
 dependencies = [
  "morrow-core",
 ]
 
 [[package]]
 name = "morrow-compiler"
-version = "1.1.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae26d274a33d5afce347467f95c80baec080919eebab987d54d3f7379ef5a3b5"
+checksum = "b33b7402ac723b6cc311f6430a6c3efa3bf51e89c7d318261ec4a980b08c920a"
 dependencies = [
  "morrow-bytecode",
  "morrow-core",
@@ -238,15 +238,15 @@ dependencies = [
 
 [[package]]
 name = "morrow-core"
-version = "1.1.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2afabe386507c9698ccda35f39b77d5a252d82e3f03534bfea468735aa5e38a1"
+checksum = "38581e30825400acaab941a0d2073bac81163210f386804709e3d8d8b2ec58ac"
 
 [[package]]
 name = "morrow-lang"
-version = "1.1.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9548dc74ff9c718341fccd12b4ac9997fbb2565274ac51fbfa97df918808a6b"
+checksum = "3b08198f8d277ab33b327c38396efb1f9fb443029dfbcedc222520a27d97fd30"
 dependencies = [
  "morrow-bytecode",
  "morrow-compiler",
@@ -257,18 +257,18 @@ dependencies = [
 
 [[package]]
 name = "morrow-syntax"
-version = "1.1.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c602ab6cb97fd96d4bb8abea2b1333e3244de8000bb5e1330a32cb86a8d2b987"
+checksum = "3c1d4c8a70aef354e62804e6b7a94eecb6cd27f4610c122ffcff7a3d29b03a7d"
 dependencies = [
  "morrow-core",
 ]
 
 [[package]]
 name = "morrow-vm"
-version = "1.1.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "628f51194832bcbd6c342d4505f451034aa07868d03bda579aecbcaf200785a4"
+checksum = "103fa673d45614bb4810bbe1ebdf844eac974d3696cc1f307cc0d7c484540d7f"
 dependencies = [
  "morrow-bytecode",
  "morrow-core",
