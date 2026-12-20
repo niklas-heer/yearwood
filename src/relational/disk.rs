@@ -30,7 +30,7 @@ type Change = (i64, u8, u64, i64);
 type Posting<'a> = (i64, &'a str, &'a str, &'a [u8], &'a str, i64);
 // The local projection can change without altering portable records or genesis.
 // A separate format tag prevents older writers from mixing index encodings.
-const ORDERED_FORMAT: &str = "yearwood/2 morrow-lang/1.1.0 book(int,int,int) fuel=1024 ordered/1";
+const ORDERED_FORMAT: &str = "yearwood/3 morrow-lang/1 book(int,int,int) fuel=1024 ordered/1";
 const META: TableDefinition<&str, &str> = TableDefinition::new("yearwood");
 const FACTS: TableDefinition<i64, &[u8]> = TableDefinition::new("facts");
 const CHANGES: TableDefinition<Change, ()> = TableDefinition::new("changes");

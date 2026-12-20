@@ -1,5 +1,5 @@
 use super::*;
-pub(super) const FORMAT: &str = "yearwood/2 morrow-lang/1.1.0 book(int,int,int) fuel=1024";
+pub(super) const FORMAT: &str = "yearwood/3 morrow-lang/1 book(int,int,int) fuel=1024";
 
 pub(super) fn key_parts(key: Key) -> (u8, u64) {
     match key {

@@ -114,3 +114,33 @@ fn all_torn_prefixes_recover_and_every_single_bit_flip_is_detected() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn catalog_writes_major_contract_and_accepts_legacy_minor_label() -> Result<()> {
+    let fault = Cell::new(Fault::Clean);
+    let store = |bytes| {
+        Log(Memory {
+            bytes,
+            fault: &fault,
+        })
+    };
+    let db = Db::create(store(Vec::new()))?;
+    let bytes = db.into_store().0.bytes;
+    let raw = String::from_utf8_lossy(&bytes);
+    assert!(raw.contains("\"runtime\":\"morrow-lang 1\""));
+
+    let mut legacy_store = store(Vec::new());
+    let mut catalog: serde_json::Value =
+        serde_json::from_slice(&yearwood::storage::Store::load(&mut store(bytes.clone()))?[0])?;
+    catalog["runtime"] = serde_json::json!("morrow-lang 1.1.0");
+    yearwood::storage::Store::commit(&mut legacy_store, 0, &serde_json::to_vec(&catalog)?)?;
+    let reopened = Db::open(legacy_store)?;
+    reopened.rules()?;
+
+    let mut bad_store = store(Vec::new());
+    catalog["runtime"] = serde_json::json!("morrow-lang 2");
+    yearwood::storage::Store::commit(&mut bad_store, 0, &serde_json::to_vec(&catalog)?)?;
+    let bad = Db::open(bad_store)?;
+    assert!(bad.rules().is_err());
+    Ok(())
+}

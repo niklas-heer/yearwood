@@ -65,6 +65,9 @@ pub enum Policy {
     Revision(u16),
 }
 
+const RUNTIME_CONTRACT: &str = "morrow-lang 1";
+const LEGACY_RUNTIME_CONTRACT: &str = "morrow-lang 1.1.0";
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Catalog {
     format: u8,
@@ -76,7 +79,7 @@ impl Default for Catalog {
     fn default() -> Self {
         Self {
             format: 1,
-            runtime: "morrow-lang 1.1.0".into(),
+            runtime: RUNTIME_CONTRACT.into(),
             original: include_str!("../original.mr").into(),
             fixed: include_str!("../fixed.mr").into(),
         }
@@ -93,7 +96,10 @@ impl Rules {
     }
     fn compile(catalog: Catalog) -> Result<Self> {
         ensure!(
-            catalog.runtime == "morrow-lang 1.1.0",
+            matches!(
+                catalog.runtime.as_str(),
+                RUNTIME_CONTRACT | LEGACY_RUNTIME_CONTRACT
+            ),
             "incompatible recorded runtime"
         );
         Ok(Self {
